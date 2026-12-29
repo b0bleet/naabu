@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"io"
 	"iter"
 	"math/big"
 	"net"
@@ -14,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mzack9999/gcache"
@@ -54,6 +57,15 @@ type Runner struct {
 	excludedIpsNP *networkpolicy.NetworkPolicy
 
 	unique gcache.Cache[string, struct{}]
+
+	stdin io.Reader // read instead of os.Stdin, unless nil
+
+	// streamChannel can't be reopened, there is nothing to stream once it's closed
+	closeStreamOnce sync.Once
+	streamClosed    atomic.Bool
+
+	outputReported       atomic.Bool // the results were, or are being, reported
+	verificationComplete atomic.Bool // the results only include verified ports
 }
 
 type Target struct {
@@ -267,10 +279,19 @@ func (r *Runner) onReceive(hostResult *result.HostResult) {
 	}
 }
 
-// RunEnumeration runs the ports enumeration flow on the targets specified
+// RunEnumeration runs the ports enumeration flow on the targets specified.
+//
+// If pctx is cancelled it stops promptly and returns nil, without reporting the
+// partial results: neither the output file is written nor OnResult is called.
+// Callers interested in them, such as the CLI, may call ShowScanResultOnExit once
+// it returned.
 func (r *Runner) RunEnumeration(pctx context.Context) error {
 	ctx, cancel := context.WithCancel(pctx)
 	defer cancel()
+
+	// the runner might have been used for another enumeration already
+	r.outputReported.Store(false)
+	r.verificationComplete.Store(false)
 
 	if privileges.IsPrivileged && r.options.ScanType == SynScan {
 		// Set values if those were specified via cli, errors are fatal
@@ -293,13 +314,30 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 			}
 		}
 		r.BackgroundWorkers(ctx)
+		// The caller is free to close the runner afterwards, the workers must not be
+		// using it anymore.
+		defer func() {
+			cancel()
+			r.scanner.StopWorkers()
+		}()
+	}
+
+	var loadErr error // in stream mode, only read once loaded is closed
+	loaded := make(chan struct{})
+	// streamLoadError waits for the targets to be loaded in background and returns
+	// the reason why they were not, unless it's that the scan was cancelled.
+	streamLoadError := func() error {
+		<-loaded
+		if ctx.Err() != nil {
+			return nil
+		}
+		return loadErr
 	}
 
 	if r.options.Stream {
-		loaded := make(chan struct{})
 		go func() {
 			defer close(loaded)
-			_ = r.loadContext(ctx)
+			loadErr = r.loadContext(ctx)
 		}()
 		// Nobody receives the targets left once the scan is over. The caller is
 		// free to close the runner afterwards, they must not be loading anymore.
@@ -378,7 +416,7 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 
 		// check if we should stop here or continue with full scan
 		if r.options.OnlyHostDiscovery {
-			r.handleOutput(r.scanner.HostDiscoveryResults)
+			r.reportOutputOnce(r.scanner.HostDiscoveryResults)
 			return nil
 		}
 	}
@@ -429,11 +467,15 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		}
 		r.wgscan.Wait()
 
+		// a scan without all of its targets must not be reported as a complete one
+		if err := streamLoadError(); err != nil {
+			return err
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
 
-		r.handleOutput(r.scanner.ScanResults)
+		r.reportOutputOnce(r.scanner.ScanResults)
 		return nil
 	case r.options.Stream && r.options.Passive: // stream passive
 		showNetworkCapabilities(r.options)
@@ -511,6 +553,10 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		}
 		r.wgscan.Wait()
 
+		// a scan without all of its targets must not be reported as a complete one
+		if err := streamLoadError(); err != nil {
+			return err
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -525,7 +571,7 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		}
 
 		// handle nmap first to integrate service information
-		if err := r.handleNmap(); err != nil {
+		if err := r.handleNmapContext(ctx); err != nil {
 			return err
 		}
 
@@ -534,7 +580,7 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		}
 
 		// then handle output with enhanced service information
-		r.handleOutput(r.scanner.ScanResults)
+		r.reportOutputOnce(r.scanner.ScanResults)
 		return nil
 	default:
 		showNetworkCapabilities(r.options)
@@ -746,7 +792,7 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		}
 
 		// handle nmap first to integrate service information
-		if err := r.handleNmap(); err != nil {
+		if err := r.handleNmapContext(ctx); err != nil {
 			return err
 		}
 
@@ -755,7 +801,7 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		}
 
 		// then handle output with enhanced service information
-		r.handleOutput(r.scanner.ScanResults)
+		r.reportOutputOnce(r.scanner.ScanResults)
 		return nil
 	}
 }
@@ -825,14 +871,33 @@ func (r *Runner) GetTargetIps(ipsCallback func() ([]*net.IPNet, []string)) (targ
 	return targets, targetsV4, targetsV6, targetsWithPort, nil
 }
 
+// ShowScanResultOnExit reports the partial results of a cancelled enumeration. It
+// must only be called once RunEnumeration returned.
+//
+// Results that were already reported are not reported again. The ports found are
+// not reported at all if they had to be verified, but that didn't complete. As it
+// has to be quick, nmap is not executed: the only service information available is
+// the one integrated before the cancellation.
 func (r *Runner) ShowScanResultOnExit() {
-	// handle nmap first to integrate service information
-	if err := r.handleNmap(); err != nil {
-		gologger.Fatal().Msgf("Could not run enumeration: %s\n", err)
+	if r.options.OnlyHostDiscovery {
+		r.reportOutputOnce(r.scanner.HostDiscoveryResults)
+		return
 	}
 
-	// then handle output with enhanced service information
-	r.handleOutput(r.scanner.ScanResults)
+	if r.options.Verify && !r.verificationComplete.Load() {
+		gologger.Warning().Msgf("The ports found are not shown: their verification did not complete\n")
+		return
+	}
+
+	r.reportOutputOnce(r.scanner.ScanResults)
+}
+
+// reportOutputOnce reports the results of the current enumeration, unless it was
+// already done. The output file would be truncated, and OnResult called again.
+func (r *Runner) reportOutputOnce(results *result.Result) {
+	if r.outputReported.CompareAndSwap(false, true) {
+		r.handleOutput(results)
+	}
 }
 
 // Close runner instance
@@ -993,6 +1058,7 @@ func (r *Runner) connectVerification(ctx context.Context) {
 	}
 
 	r.scanner.ScanResults.Replace(verifiedResult)
+	r.verificationComplete.Store(true)
 }
 
 func (r *Runner) BackgroundWorkers(ctx context.Context) {
@@ -1383,8 +1449,11 @@ func (r *Runner) handleOutput(scanResults *result.Result) {
 						err = WriteJSONOutputWithMac(host, hostIP, macAddress, nil, r.options.OutputCDN, isCDNIP, cdnName, r.options.ExcludeOutputFields, file)
 					} else if r.options.CSV {
 						err = WriteCsvOutputWithMac(host, hostIP, macAddress, nil, r.options.OutputCDN, isCDNIP, cdnName, csvFileHeaderEnabled, r.options.ExcludeOutputFields, file)
+					} else if r.options.OutputCDN && isCDNIP && cdnName != "" {
+						// WriteHostOutput only writes hosts along with their ports
+						_, err = fmt.Fprintf(file, "%s [%s]\n", host, cdnName)
 					} else {
-						err = WriteHostOutput(host, nil, r.options.OutputCDN, cdnName, file)
+						_, err = fmt.Fprintf(file, "%s\n", host)
 					}
 					if err != nil {
 						gologger.Error().Msgf("Could not write results to file %s for %s: %s\n", output, host, err)

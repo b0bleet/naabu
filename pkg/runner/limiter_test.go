@@ -1,8 +1,10 @@
 package runner
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io/fs"
 	"math"
 	"net"
 	"os"
@@ -14,12 +16,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/projectdiscovery/naabu/v2/pkg/port"
 	"github.com/projectdiscovery/naabu/v2/pkg/protocol"
 	"github.com/projectdiscovery/naabu/v2/pkg/result"
+	readerutil "github.com/projectdiscovery/utils/reader"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1143,7 +1147,7 @@ func TestActiveStreamCancelStopsPromptly(t *testing.T) {
 // scanReport tracks everything that is only reported once a scan is over
 type scanReport struct {
 	output     string // file specified with -o
-	nmapMarker string // created by the fake nmap, empty if it's not installed
+	nmapMarker string // written by the fake nmap, empty if it's not installed
 	results    atomic.Int64
 }
 
@@ -1158,9 +1162,13 @@ func trackReport(t *testing.T, options *Options) *scanReport {
 	return report
 }
 
-// installFakeNmap configures the options to run nmap and puts an executable with
-// that name, which only leaves a marker file behind, before the real one in PATH.
-func (r *scanReport) installFakeNmap(t *testing.T, options *Options) {
+// nmapMarkerEnv is the variable that tells the fake nmap which file to write to
+const nmapMarkerEnv = "NAABU_TEST_NMAP_MARKER"
+
+// installFakeNmap configures the options to run nmap and puts a shell script with
+// that name before the real one in PATH. Each time it's executed it appends its
+// PID to the marker file, then it runs the commands in body, if any.
+func (r *scanReport) installFakeNmap(t *testing.T, options *Options, body ...string) {
 	t.Helper()
 
 	if runtime.GOOS == "windows" {
@@ -1170,8 +1178,9 @@ func (r *scanReport) installFakeNmap(t *testing.T, options *Options) {
 	dir := t.TempDir()
 	r.nmapMarker = filepath.Join(dir, "executed")
 	executable := filepath.Join(dir, "nmap")
-	script := fmt.Sprintf("#!/bin/sh\n: > '%s'\n", r.nmapMarker)
-	require.NoError(t, os.WriteFile(executable, []byte(script), 0o755))
+	script := append([]string{"#!/bin/sh", `echo "$$" >> "$` + nmapMarkerEnv + `"`}, body...)
+	require.NoError(t, os.WriteFile(executable, []byte(strings.Join(script, "\n")+"\n"), 0o755))
+	t.Setenv(nmapMarkerEnv, r.nmapMarker)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	found, err := exec.LookPath("nmap")
@@ -1181,15 +1190,44 @@ func (r *scanReport) installFakeNmap(t *testing.T, options *Options) {
 	options.NmapCLI = "nmap -sV"
 }
 
+// nmapRuns returns the PID of each execution of the fake nmap so far
+func (r *scanReport) nmapRuns() []string {
+	content, err := os.ReadFile(r.nmapMarker)
+	if err != nil {
+		return nil // never executed
+	}
+	return strings.Fields(string(content))
+}
+
 // assertNothing checks that no results were reported at all
 func (r *scanReport) assertNothing(t *testing.T) {
 	t.Helper()
 
-	assert.NoFileExists(t, r.output, "the output file was written after the cancellation")
-	assert.Zero(t, r.results.Load(), "OnResult was called after the cancellation")
+	r.assertNotReported(t)
 	if r.nmapMarker != "" {
 		assert.NoFileExists(t, r.nmapMarker, "nmap was executed after the cancellation")
 	}
+}
+
+// assertNotReported is like assertNothing, but nmap might have been executed
+func (r *scanReport) assertNotReported(t *testing.T) {
+	t.Helper()
+
+	assert.NoFileExists(t, r.output, "the output file was written after the cancellation")
+	assert.Zero(t, r.results.Load(), "OnResult was called after the cancellation")
+}
+
+// assertReportedOnce checks that the given ports, as ip:port, of a single host
+// were reported exactly once.
+func (r *scanReport) assertReportedOnce(t *testing.T, expected []string) {
+	t.Helper()
+
+	output, err := os.ReadFile(r.output)
+	if assert.NoError(t, err, "the output file must be written") {
+		assert.ElementsMatch(t, expected, strings.Fields(string(output)),
+			"the output file must contain each port exactly once")
+	}
+	assert.EqualValues(t, 1, r.results.Load(), "OnResult must be called once for each host")
 }
 
 // runningEnumeration is an enumeration in progress on another goroutine
@@ -1216,11 +1254,18 @@ func startEnumeration(t *testing.T, ctx context.Context, runner *Runner) *runnin
 func (e *runningEnumeration) wait(t *testing.T) {
 	t.Helper()
 
+	e.waitAtMost(t, 30*time.Second)
+}
+
+// waitAtMost is like wait, with a custom limit
+func (e *runningEnumeration) waitAtMost(t *testing.T, limit time.Duration) {
+	t.Helper()
+
 	select {
 	case err := <-e.done:
 		require.NoError(t, err, "the enumeration must return nil, even if cancelled")
-	case <-time.After(30 * time.Second):
-		require.FailNow(t, "the enumeration did not return within 30s")
+	case <-time.After(limit):
+		require.FailNowf(t, "enumeration blocked", "the enumeration did not return within %s", limit)
 	}
 }
 
@@ -1232,6 +1277,24 @@ func (e *runningEnumeration) cancelAndWait(t *testing.T) time.Duration {
 	e.cancel()
 	e.wait(t)
 	return time.Since(cancelledAt)
+}
+
+// showResultsOnExit reports the results of a cancelled enumeration, that must have
+// returned already, as the CLI does once it's interrupted.
+func showResultsOnExit(t *testing.T, runner *Runner) {
+	t.Helper()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runner.ShowScanResultOnExit()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the results were not shown within 5s")
+	}
 }
 
 // isolateTempDir makes the test use its own directory for temporary files
@@ -1268,6 +1331,21 @@ func addOpenPorts(t *testing.T, runner *Runner, portList string) []string {
 		added = append(added, net.JoinHostPort("127.0.0.1", p))
 	}
 	return added
+}
+
+// closedPorts returns a list of ports of 127.0.0.1 nobody is listening on
+func closedPorts(t *testing.T, n int) string {
+	t.Helper()
+
+	var portList []string
+	for i := 0; i < n; i++ {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		// only once all of them are known, to not get the same one twice
+		defer func() { _ = listener.Close() }()
+		portList = append(portList, strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
+	}
+	return strings.Join(portList, ",")
 }
 
 // scannedPorts returns the ports in the results of the scan as ip:port
@@ -1452,11 +1530,7 @@ func TestRunEnumerationCancelSkipsOutputAndNmap(t *testing.T) {
 			assert.Zero(t, counter.total(), "the ports were scanned after the cancellation")
 			report.assertNothing(t)
 
-			// Scanner.Close resets its ListenHandler without waiting for the workers
-			// that receive raw packets, which might still be reading it. That's not
-			// what is being tested: close a copy, they keep using the original.
-			scanner := *runner.scanner
-			runner.scanner = &scanner
+			// the workers that receive raw packets must not be using the scanner anymore
 			require.NoError(t, runner.Close())
 		})
 	}
@@ -1596,6 +1670,246 @@ func TestRunEnumerationCancelWhileLoadingTargets(t *testing.T) {
 	report.assertNothing(t)
 	require.NoError(t, runner.Close())
 	assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was left behind")
+}
+
+// TestRunEnumerationCancelDuringNmapStopsNmapAndDoesNotRelaunch checks that nmap,
+// which might run for hours, is killed along with the scan. The ports found must
+// still be reported on exit, but without executing nmap all over again.
+func TestRunEnumerationCancelDuringNmapStopsNmapAndDoesNotRelaunch(t *testing.T) {
+	tests := []struct {
+		name            string
+		passive, verify bool
+	}{
+		{name: "default"},
+		// nmap follows a verification that was completed: its results are reliable
+		{name: "default_verified", verify: true},
+		{name: "passive_stream", passive: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, openPort := newConnCounter(t, 1)
+			options := &Options{
+				Host:              []string{"127.0.0.1"},
+				Ports:             openPort,
+				ScanType:          ConnectScan,
+				Rate:              100,
+				Retries:           1,
+				WarmUpTime:        1,
+				SkipHostDiscovery: true,
+				Timeout:           2 * time.Second,
+				Silent:            true,
+				Verify:            tt.verify,
+				OnReceive:         func(*result.HostResult) {},
+			}
+			if tt.passive {
+				// not looked up on external services, unlike ranges
+				options.Host, options.Ports = []string{"127.0.0.1:80"}, ""
+				options.Stream, options.Passive = true, true
+			}
+			report := trackReport(t, options)
+			// exec keeps the PID: there are no children left if it's killed
+			report.installFakeNmap(t, options, "exec sleep 30")
+
+			runner, err := NewRunner(options)
+			require.NoError(t, err)
+			if tt.passive {
+				addOpenPorts(t, runner, openPort)
+			}
+			if tt.verify {
+				addOpenPorts(t, runner, closedPorts(t, 2)) // dropped by the verification
+			}
+
+			enumeration := startEnumeration(t, context.Background(), runner)
+			require.Eventually(t, func() bool { return len(report.nmapRuns()) == 1 },
+				20*time.Second, time.Millisecond, "nmap must be running before cancelling the scan")
+
+			cancelledAt := time.Now()
+			enumeration.cancel()
+			enumeration.waitAtMost(t, 10*time.Second)
+			assert.Less(t, time.Since(cancelledAt), 2*time.Second, "the scan did not stop promptly")
+
+			pid, err := strconv.Atoi(report.nmapRuns()[0])
+			require.NoError(t, err)
+			process, err := os.FindProcess(pid)
+			require.NoError(t, err)
+			assert.Error(t, process.Signal(syscall.Signal(0)), "nmap is still running")
+			report.assertNotReported(t)
+
+			showResultsOnExit(t, runner)
+
+			assert.Len(t, report.nmapRuns(), 1, "nmap was executed again on exit")
+			report.assertReportedOnce(t, []string{net.JoinHostPort("127.0.0.1", openPort)})
+			require.NoError(t, runner.Close())
+		})
+	}
+}
+
+// TestRunEnumerationCancelDuringOutputDoesNotDuplicate checks that a cancellation
+// received while the results are being reported doesn't report them twice.
+func TestRunEnumerationCancelDuringOutputDoesNotDuplicate(t *testing.T) {
+	tests := []struct {
+		name            string
+		stream, passive bool
+	}{
+		{name: "default"},
+		{name: "active_stream", stream: true},
+		{name: "passive_stream", stream: true, passive: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, portList := newConnCounter(t, 3)
+			options := &Options{
+				Host:              []string{"127.0.0.1"},
+				Ports:             portList,
+				ScanType:          ConnectScan,
+				Stream:            tt.stream,
+				Passive:           tt.passive,
+				Rate:              100,
+				Retries:           1,
+				WarmUpTime:        1,
+				SkipHostDiscovery: true,
+				Timeout:           2 * time.Second,
+				Silent:            true,
+				OnReceive:         func(*result.HostResult) {},
+			}
+			if tt.passive {
+				// not looked up on external services, unlike ranges
+				options.Host, options.Ports = []string{"127.0.0.1:80"}, ""
+			}
+			report := trackReport(t, options)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			onResult := options.OnResult
+			options.OnResult = func(hostResult *result.HostResult) {
+				onResult(hostResult)
+				cancel()
+			}
+
+			runner, err := NewRunner(options)
+			require.NoError(t, err)
+			if tt.passive {
+				addOpenPorts(t, runner, portList)
+			}
+			startEnumeration(t, ctx, runner).wait(t)
+			require.Error(t, ctx.Err(), "the scan was not cancelled while reporting its results")
+
+			var expected []string
+			for _, p := range strings.Split(portList, ",") {
+				expected = append(expected, net.JoinHostPort("127.0.0.1", p))
+			}
+			report.assertReportedOnce(t, expected)
+
+			// the same results would be written, tell the files apart by their time
+			writtenAt := time.Now().Add(-time.Hour).Truncate(time.Second)
+			require.NoError(t, os.Chtimes(report.output, writtenAt, writtenAt))
+
+			showResultsOnExit(t, runner)
+
+			report.assertReportedOnce(t, expected)
+			info, err := os.Stat(report.output)
+			require.NoError(t, err)
+			assert.True(t, info.ModTime().Equal(writtenAt), "the output file was written again on exit")
+			require.NoError(t, runner.Close())
+		})
+	}
+}
+
+// TestRunEnumerationCancelVerifyInterruptDoesNotReportUnverified checks that the
+// ports whose verification was interrupted, some of which might be closed, are
+// not reported on exit either.
+func TestRunEnumerationCancelVerifyInterruptDoesNotReportUnverified(t *testing.T) {
+	const listeners = 10
+
+	for name, passive := range map[string]bool{"default": false, "passive_stream": true} {
+		t.Run(name, func(t *testing.T) {
+			var received atomic.Int64
+			counter, openPorts := newConnCounter(t, listeners)
+			options := &Options{
+				Host:              []string{"127.0.0.1"},
+				Ports:             openPorts,
+				ScanType:          ConnectScan,
+				Rate:              10, // one connection every 100ms
+				Retries:           1,
+				WarmUpTime:        1,
+				SkipHostDiscovery: true,
+				Timeout:           2 * time.Second,
+				Silent:            true,
+				Verify:            true,
+				OnReceive:         func(*result.HostResult) { received.Add(1) },
+			}
+			if passive {
+				// not looked up on external services, unlike ranges
+				options.Host, options.Ports = []string{"127.0.0.1:80"}, ""
+				options.Stream, options.Passive = true, true
+			}
+			report := trackReport(t, options)
+			report.installFakeNmap(t, options)
+
+			runner, err := NewRunner(options)
+			require.NoError(t, err)
+			expected := addOpenPorts(t, runner, openPorts+","+closedPorts(t, 3))
+
+			// ports already found are not scanned, only the verification connects to them
+			enumeration := startEnumeration(t, context.Background(), runner)
+			require.Eventually(t, func() bool { return counter.total() >= 1 },
+				20*time.Second, time.Millisecond, "the verification must start before being cancelled")
+			enumeration.cancelAndWait(t)
+			require.Less(t, len(counter.byPort()), listeners, "all the ports were verified despite the cancellation")
+			report.assertNothing(t)
+
+			showResultsOnExit(t, runner)
+
+			report.assertNothing(t)
+			assert.Zero(t, received.Load(), "ports not verified were sent to OnReceive")
+			assert.ElementsMatch(t, expected, scannedPorts(runner),
+				"the results were replaced by the ones of a partial verification")
+			require.NoError(t, runner.Close())
+		})
+	}
+}
+
+// TestRunEnumerationCancelHostDiscoveryShowResultOnExit checks that the hosts found
+// by an interrupted host discovery, which has no ports, are reported on exit.
+func TestRunEnumerationCancelHostDiscoveryShowResultOnExit(t *testing.T) {
+	_, portList := newConnCounter(t, 3) // it's disabled with less ports
+	options := &Options{
+		Host:              []string{"127.0.0.1"},
+		Ports:             portList,
+		ScanType:          SynScan,
+		OnlyHostDiscovery: true,
+		WarmUpTime:        2,
+		Rate:              1,
+		Retries:           1,
+		Timeout:           2 * time.Second,
+		Silent:            true,
+		OnReceive:         func(*result.HostResult) {},
+	}
+	if !options.shouldDiscoverHosts() || !options.shouldUseRawPackets() {
+		t.Skip("requires the privileges to send raw packets")
+	}
+	report := trackReport(t, options)
+
+	runner, err := NewRunner(options)
+	require.NoError(t, err)
+	runner.scanner.HostDiscoveryResults.AddIp("127.0.0.1")
+
+	enumeration := startEnumeration(t, context.Background(), runner)
+	time.Sleep(100 * time.Millisecond) // the warm up takes 2s
+	returnedAfter := enumeration.cancelAndWait(t)
+	assert.Less(t, returnedAfter, 1500*time.Millisecond, "the scan did not stop promptly")
+	report.assertNothing(t)
+
+	showResultsOnExit(t, runner)
+
+	assert.EqualValues(t, 1, report.results.Load(), "OnResult must be called once for each host")
+	output, err := os.ReadFile(report.output)
+	if assert.NoError(t, err, "the output file must be written") {
+		assert.Contains(t, string(output), "127.0.0.1", "the output file must contain the hosts found")
+	}
+	require.NoError(t, runner.Close())
 }
 
 // newVerificationRunner returns a runner which already found all the given ports
@@ -2015,4 +2329,313 @@ func TestStreamCancelNoTargetsFileRaceOrLeak(t *testing.T) {
 	// files might also be created after closing the runner
 	time.Sleep(200 * time.Millisecond)
 	assert.Empty(t, targetsFiles(t, tmpDir), "temporary files were left behind")
+}
+
+// newInputPipe makes the runner read its targets from a pipe instead of os.Stdin.
+// Both ends are open until the end of the test.
+func newInputPipe(t *testing.T, runner *Runner, timeout time.Duration) (reader, writer *os.File) {
+	t.Helper()
+
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = writer.Close()
+		_ = reader.Close()
+	})
+
+	runner.stdin = reader
+	runner.options.Stdin = true
+	runner.options.InputReadTimeout = timeout
+	return reader, writer
+}
+
+// TestStreamCancelLoadErrorReturnedWithoutTruncatingOutput checks that targets that
+// can't be loaded in background are not mistaken for a scan without results, which
+// would replace the output of the previous one.
+func TestStreamCancelLoadErrorReturnedWithoutTruncatingOutput(t *testing.T) {
+	const sentinel = "sentinel\n"
+
+	inputs := []struct {
+		name  string
+		setup func(t *testing.T, runner *Runner)
+		want  error // any if nil
+	}{
+		{
+			name: "missing hosts file",
+			setup: func(t *testing.T, runner *Runner) {
+				runner.options.HostsFile = filepath.Join(t.TempDir(), "missing.txt")
+			},
+			want: fs.ErrNotExist,
+		},
+		{
+			// it can be opened but not read, even by root
+			name: "unreadable hosts file",
+			setup: func(t *testing.T, runner *Runner) {
+				runner.options.HostsFile = t.TempDir()
+			},
+		},
+		{
+			name: "stalled stdin",
+			setup: func(t *testing.T, runner *Runner) {
+				_, writer := newInputPipe(t, runner, 100*time.Millisecond)
+				_, err := writer.WriteString("127.0.0.1\n")
+				require.NoError(t, err)
+			},
+			want: readerutil.ErrTimeout,
+		},
+	}
+
+	for _, passive := range []bool{false, true} {
+		for _, input := range inputs {
+			t.Run(fmt.Sprintf("%s with passive=%t", input.name, passive), func(t *testing.T) {
+				tmpDir := isolateTempDir(t)
+				counter, portList := newConnCounter(t, 1)
+				options := &Options{
+					Ports:             portList,
+					ScanType:          ConnectScan,
+					Stream:            true,
+					Passive:           passive,
+					Rate:              10,
+					Retries:           1,
+					SkipHostDiscovery: true,
+					Timeout:           2 * time.Second,
+					Silent:            true,
+					Verify:            true,
+					OnReceive:         func(*result.HostResult) {},
+				}
+				report := trackReport(t, options)
+				report.installFakeNmap(t, options)
+				require.NoError(t, os.WriteFile(report.output, []byte(sentinel), 0o600))
+
+				runner, err := NewRunner(options)
+				require.NoError(t, err)
+				// otherwise there would be nothing to verify and to report anyway
+				addOpenPorts(t, runner, portList)
+				input.setup(t, runner)
+
+				select {
+				case err := <-async(func() error { return runner.RunEnumeration(context.Background()) }):
+					assert.Error(t, err, "the targets were not loaded, but no error was returned")
+					if input.want != nil {
+						assert.ErrorIs(t, err, input.want)
+					}
+				case <-time.After(10 * time.Second):
+					require.FailNow(t, "the enumeration did not return within 10s")
+				}
+
+				output, err := os.ReadFile(report.output)
+				require.NoError(t, err)
+				assert.Equal(t, sentinel, string(output), "the existing output file was overwritten")
+				assert.Zero(t, report.results.Load(), "OnResult was called despite the error")
+				assert.Empty(t, report.nmapRuns(), "nmap was executed despite the error")
+				assert.Zero(t, counter.total(), "the ports were verified despite the error")
+				assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was left behind")
+				require.NoError(t, runner.Close())
+			})
+		}
+	}
+}
+
+// TestStreamCancelLoadRetryNoPanic checks that the targets can be loaded again after
+// a failure, which already closed the stream, without crashing the process.
+func TestStreamCancelLoadRetryNoPanic(t *testing.T) {
+	tests := []struct {
+		name string
+		fix  func(t *testing.T, options *Options)
+	}{
+		{name: "hosts file still missing", fix: func(*testing.T, *Options) {}},
+		{
+			name: "valid hosts file",
+			fix: func(t *testing.T, options *Options) {
+				options.HostsFile = filepath.Join(t.TempDir(), "hosts.txt")
+				require.NoError(t, os.WriteFile(options.HostsFile, []byte("127.0.0.1\n"), 0o600))
+			},
+		},
+		{
+			name: "host instead of hosts file",
+			fix: func(_ *testing.T, options *Options) {
+				options.HostsFile, options.Host = "", []string{"127.0.0.1"}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runner := newTargetsRunner(t, true, "80")
+			runner.options.Host = nil
+			runner.options.HostsFile = filepath.Join(t.TempDir(), "missing.txt")
+			require.ErrorIs(t, runner.Load(), fs.ErrNotExist)
+
+			tt.fix(t, runner.options)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := async(func() error {
+				assert.NotPanics(t, func() { _ = runner.loadContext(ctx) })
+				return nil
+			})
+
+			// nobody is receiving the targets, if they are sent it has to be cancelled
+			select {
+			case <-done:
+				return
+			case <-time.After(200 * time.Millisecond):
+				cancel()
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "still blocked 5s after the cancellation")
+			}
+		})
+	}
+}
+
+// newHostsFIFO makes the runner read its targets from a named pipe, which can't be
+// opened until there is also a writer.
+func newHostsFIFO(t *testing.T, runner *Runner) string {
+	t.Helper()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("requires named pipes to be files")
+	}
+
+	// syscall.Mkfifo is not defined on windows, where this file is compiled too
+	fifo := filepath.Join(t.TempDir(), "hosts.fifo")
+	output, err := exec.Command("mkfifo", fifo).CombinedOutput()
+	require.NoError(t, err, "%s", output)
+
+	runner.options.HostsFile = fifo
+	return fifo
+}
+
+// TestStreamCancelBlockingInputNoTempFileOrStolenBytes checks that waiting for the
+// targets can be interrupted without leaving anything behind: neither files nor
+// goroutines that keep reading data meant for somebody else.
+func TestStreamCancelBlockingInputNoTempFileOrStolenBytes(t *testing.T) {
+	// startLoading loads the targets, which must block, until the returned function
+	// is called: it returns how long the call took to give up.
+	startLoading := func(t *testing.T, runner *Runner) (cancelAndWait func() time.Duration) {
+		t.Helper()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		done := async(func() error { return runner.loadContext(ctx) })
+
+		select {
+		case err := <-done:
+			require.FailNowf(t, "not blocked", "returned %v without any input", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		return func() time.Duration {
+			t.Helper()
+
+			cancelledAt := time.Now()
+			cancel()
+			requireCancelled(t, done)
+			return time.Since(cancelledAt)
+		}
+	}
+
+	t.Run("fifo_open_cancel", func(t *testing.T) {
+		tmpDir := isolateTempDir(t)
+		runner := newTargetsRunner(t, false, "80")
+		fifo := newHostsFIFO(t, runner)
+		t.Cleanup(func() {
+			// release it, if it's still waiting for a writer despite the cancellation
+			if f, err := os.OpenFile(fifo, os.O_RDWR, 0); err == nil {
+				_ = f.Close()
+			}
+		})
+
+		cancelAndWait := startLoading(t, runner)
+		assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was created before opening the input")
+
+		assert.Less(t, cancelAndWait(), time.Second, "it did not give up promptly")
+		assert.Empty(t, runner.targetsFile)
+		assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was left behind")
+
+		// A writer can only be opened without blocking if there is a reader. It would
+		// be one that was abandoned: it would take the data of the next writer.
+		time.Sleep(100 * time.Millisecond)
+		writer, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+		if err == nil {
+			_ = writer.Close()
+		}
+		assert.ErrorIs(t, err, syscall.ENXIO, "the named pipe is still being opened for reading")
+	})
+
+	// the way process substitution works in some shells
+	t.Run("fifo_late_writer", func(t *testing.T) {
+		tmpDir := isolateTempDir(t)
+		runner := newTargetsRunner(t, false, "80")
+		runner.options.Host = nil
+		fifo := newHostsFIFO(t, runner)
+
+		loaded := async(runner.Load)
+		time.Sleep(50 * time.Millisecond)
+		written := async(func() error { return os.WriteFile(fifo, []byte("127.0.0.1\n"), 0) })
+
+		for name, done := range map[string]<-chan error{"reader": loaded, "writer": written} {
+			select {
+			case err := <-done:
+				require.NoError(t, err, name)
+			case <-time.After(5 * time.Second):
+				require.FailNowf(t, "named pipe blocked", "the %s did not return within 5s", name)
+			}
+		}
+		assert.True(t, runner.scanner.IPRanger.Contains("127.0.0.1"), "the target was not added")
+		assert.Len(t, targetsFiles(t, tmpDir), 1)
+	})
+
+	t.Run("stdin_pipe_cancel_does_not_steal_subsequent_bytes", func(t *testing.T) {
+		const data = "after-cancel\n"
+
+		tmpDir := isolateTempDir(t)
+		runner := newTargetsRunner(t, false, "80")
+		reader, writer := newInputPipe(t, runner, 0) // without a timeout
+
+		assert.Less(t, startLoading(t, runner)(), time.Second, "it did not give up promptly")
+		assert.Empty(t, runner.targetsFile)
+		assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was left behind")
+
+		_, err := writer.WriteString(data)
+		require.NoError(t, err)
+		var got string
+		read := async(func() (err error) {
+			got, err = bufio.NewReader(reader).ReadString('\n')
+			return err
+		})
+		select {
+		case err := <-read:
+			require.NoError(t, err, "the pipe can't be read anymore")
+			assert.Equal(t, data, got, "part of the data was read after the cancellation")
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "the data was read after the cancellation")
+		}
+	})
+
+	t.Run("stdin_pipe_idle_timeout", func(t *testing.T) {
+		const timeout = 100 * time.Millisecond
+
+		tmpDir := isolateTempDir(t)
+		runner := newTargetsRunner(t, false, "80")
+		_, writer := newInputPipe(t, runner, timeout)
+		_, err := writer.WriteString("127.0.0.1\n")
+		require.NoError(t, err)
+
+		startedAt := time.Now()
+		select {
+		case err := <-async(func() error { return runner.loadContext(context.Background()) }):
+			require.ErrorIs(t, err, readerutil.ErrTimeout)
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "the timeout was ignored")
+		}
+		elapsed := time.Since(startedAt)
+		assert.GreaterOrEqual(t, elapsed, timeout, "the input was not given enough time")
+		assert.Less(t, elapsed, 2*time.Second, "it did not give up promptly")
+		assert.Empty(t, runner.targetsFile)
+		assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was left behind")
+	})
 }

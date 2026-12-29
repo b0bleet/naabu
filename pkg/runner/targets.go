@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/projectdiscovery/gologger"
 	"github.com/projectdiscovery/mapcidr/asn"
@@ -19,6 +21,13 @@ import (
 	readerutil "github.com/projectdiscovery/utils/reader"
 	"github.com/remeh/sizedwaitgroup"
 )
+
+// inputBufferSize is the size of the chunks in which the targets are read
+const inputBufferSize = 32 * 1024
+
+// errStreamClosed is returned when there are targets to stream, but the stream was
+// already closed, as it happens once all the targets, or none of them, are loaded.
+var errStreamClosed = fmt.Errorf("the stream of targets is already closed: %w", io.ErrClosedPipe)
 
 // Load merges all the target sources into a file and pre-processes them
 func (r *Runner) Load() error {
@@ -34,6 +43,10 @@ func (r *Runner) loadContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		r.closeStream()
 		return err
+	}
+	// none of the targets could be streamed, they must not be silently ignored
+	if r.options.Stream && r.streamClosed.Load() {
+		return errStreamClosed
 	}
 
 	r.scanner.ListenHandler.Phase.Set(scan.Init)
@@ -57,41 +70,202 @@ func (r *Runner) loadContext(ctx context.Context) error {
 	return nil
 }
 
-// closeStream signals that there are no more targets to stream, if in stream mode
+// closeStream signals that there are no more targets to stream, if in stream mode.
+// It can be called more than once.
 func (r *Runner) closeStream() {
 	if r.options.Stream && r.streamChannel != nil {
-		close(r.streamChannel)
+		r.closeStreamOnce.Do(func() {
+			r.streamClosed.Store(true)
+			close(r.streamChannel)
+		})
 	}
 }
 
-// contextReader is a reader whose reads can be interrupted, even while blocked
-type contextReader struct {
-	ctx    context.Context
-	reader io.Reader
+// openFileContext opens a file for reading. Opening a named pipe blocks until there
+// is also a writer: it gives up as soon as ctx is done, returning the reason.
+func openFileContext(ctx context.Context, path string) (*os.File, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeNamedPipe == 0 {
+		return os.Open(path)
+	}
+	return openNamedPipe(ctx, path)
 }
 
-// Read is abandoned in background if ctx is done: the buffer must not be used
-// again after an error.
-func (c contextReader) Read(p []byte) (int, error) {
-	if err := c.ctx.Err(); err != nil {
-		return 0, err
+// copyHostsFile copies the file with the targets to dst, until ctx is done
+func copyHostsFile(ctx context.Context, dst io.Writer, src *os.File) error {
+	info, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	// only these might wait for somebody to write, for as long as it takes
+	if info.Mode()&(os.ModeNamedPipe|os.ModeCharDevice) != 0 {
+		return copyBlockingInput(ctx, dst, src, 0)
+	}
+	return copyInput(ctx, dst, src)
+}
+
+// copyInput copies src to dst until EOF in the calling goroutine. It gives up if ctx
+// is done, returning the reason, but it can't interrupt a read that is blocked.
+func copyInput(ctx context.Context, dst io.Writer, src io.Reader) error {
+	buf := make([]byte, inputBufferSize)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, readErr := src.Read(buf)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if n > 0 {
+			if _, err := dst.Write(buf[:n]); err != nil {
+				return err
+			}
+		}
+		if readErr == io.EOF {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+}
+
+// copyBlockingInput is like copyInput, but it's also able to interrupt a read that is
+// blocked: as soon as ctx is done, or with readerutil.ErrTimeout if nothing is read
+// for idleTimeout, unless it's not positive.
+func copyBlockingInput(ctx context.Context, dst io.Writer, src io.Reader, idleTimeout time.Duration) error {
+	// not all the files support deadlines, it depends on what they refer to
+	if d, ok := src.(deadlineReader); ok && d.SetReadDeadline(time.Time{}) == nil {
+		return copyDeadlineInput(ctx, dst, d, idleTimeout)
+	}
+	return copyBackgroundInput(ctx, dst, src, idleTimeout)
+}
+
+// deadlineReader is a reader whose reads can be interrupted
+type deadlineReader interface {
+	io.Reader
+	SetReadDeadline(t time.Time) error
+}
+
+// idleTimeoutReader is a reader whose reads fail with readerutil.ErrTimeout if they
+// take longer than timeout, unless it's not positive.
+type idleTimeoutReader struct {
+	ctx     context.Context
+	src     deadlineReader
+	timeout time.Duration
+}
+
+func (r idleTimeoutReader) Read(p []byte) (int, error) {
+	if r.timeout > 0 {
+		if err := r.src.SetReadDeadline(time.Now().Add(r.timeout)); err != nil {
+			return 0, err
+		}
+		// It might have just replaced the deadline set upon cancellation. If it's
+		// cancelled after this check instead, that one is the last to be set.
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
 	}
 
-	type readResult struct {
-		n   int
-		err error
+	n, err := r.src.Read(p)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		err = readerutil.ErrTimeout
 	}
-	done := make(chan readResult, 1)
+	return n, err
+}
+
+// copyDeadlineInput is copyBlockingInput for readers that support deadlines. Nothing
+// is left running once it returns, thus src can be safely used by somebody else.
+func copyDeadlineInput(ctx context.Context, dst io.Writer, src deadlineReader, idleTimeout time.Duration) error {
+	finished, watcherDone := make(chan struct{}), make(chan struct{})
 	go func() {
-		n, err := c.reader.Read(p)
-		done <- readResult{n: n, err: err}
+		defer close(watcherDone)
+
+		select {
+		case <-ctx.Done():
+			// interrupts the read in progress and prevents further ones
+			_ = src.SetReadDeadline(time.Now())
+		case <-finished:
+		}
+	}()
+	defer func() {
+		close(finished)
+		<-watcherDone
+		_ = src.SetReadDeadline(time.Time{})
 	}()
 
-	select {
-	case <-c.ctx.Done():
-		return 0, c.ctx.Err()
-	case res := <-done:
-		return res.n, res.err
+	return copyInput(ctx, dst, idleTimeoutReader{ctx: ctx, src: src, timeout: idleTimeout})
+}
+
+// copyBackgroundInput is copyBlockingInput for any other reader. There is no way to
+// interrupt a read in progress: if it gives up, that one is abandoned in background
+// and what it returns, if ever, is lost. No further reads are performed.
+func copyBackgroundInput(ctx context.Context, dst io.Writer, src io.Reader, idleTimeout time.Duration) error {
+	type chunk struct {
+		data []byte
+		err  error
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	chunks := make(chan chunk)
+	finished := make(chan struct{})
+	defer close(finished)
+	go func() {
+		// never shared, the read using it might outlive this call
+		buf := make([]byte, inputBufferSize)
+		for {
+			n, err := src.Read(buf)
+			select {
+			case chunks <- chunk{data: bytes.Clone(buf[:n]), err: err}:
+			case <-finished:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	var (
+		timer *time.Timer
+		idle  <-chan time.Time // blocks forever without a timeout
+	)
+	if idleTimeout > 0 {
+		timer = time.NewTimer(idleTimeout)
+		defer timer.Stop()
+		idle = timer.C
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-idle:
+			return readerutil.ErrTimeout
+		case c := <-chunks:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if len(c.data) > 0 {
+				if _, err := dst.Write(c.data); err != nil {
+					return err
+				}
+			}
+			if c.err == io.EOF {
+				return nil
+			}
+			if c.err != nil {
+				return c.err
+			}
+			if timer != nil {
+				timer.Reset(idleTimeout)
+			}
+		}
 	}
 }
 
@@ -100,6 +274,21 @@ func (c contextReader) Read(p []byte) (int, error) {
 func (r *Runner) mergeToFile(ctx context.Context) (filename string, err error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+
+	// Opened before creating the temporary file, as it might fail or block for as long
+	// as there is nobody writing to it
+	var hostsFile *os.File
+	if r.options.HostsFile != "" {
+		hostsFile, err = openFileContext(ctx, r.options.HostsFile)
+		if err != nil {
+			return "", err
+		}
+		defer func() {
+			if err := hostsFile.Close(); err != nil {
+				gologger.Error().Msgf("Could not close file %s: %s\n", r.options.HostsFile, err)
+			}
+		}()
 	}
 
 	// merge all targets in a unique file
@@ -123,36 +312,36 @@ func (r *Runner) mergeToFile(ctx context.Context) (filename string, err error) {
 	// target defined via CLI argument
 	if len(r.options.Host) > 0 {
 		for _, v := range r.options.Host {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
 			_, _ = fmt.Fprintf(tempInput, "%s\n", v)
 		}
 	}
 
 	// Targets from file
-	if r.options.HostsFile != "" {
-		f, err := os.Open(r.options.HostsFile)
-		if err != nil {
-			return "", err
-		}
-		defer func() {
-			if err := f.Close(); err != nil {
-				gologger.Error().Msgf("Could not close file %s: %s\n", r.options.HostsFile, err)
-			}
-		}()
-		if _, err := io.Copy(tempInput, contextReader{ctx: ctx, reader: f}); err != nil {
+	if hostsFile != nil {
+		if err := copyHostsFile(ctx, tempInput, hostsFile); err != nil {
 			return "", err
 		}
 	}
 
 	// targets from STDIN
 	if r.options.Stdin {
-		timeoutReader := readerutil.TimeoutReader{Reader: os.Stdin, Timeout: r.options.InputReadTimeout}
-		if _, err := io.Copy(tempInput, contextReader{ctx: ctx, reader: timeoutReader}); err != nil {
+		var stdin io.Reader = os.Stdin
+		if r.stdin != nil {
+			stdin = r.stdin
+		}
+		if err := copyBlockingInput(ctx, tempInput, stdin, r.options.InputReadTimeout); err != nil {
 			return "", err
 		}
 	}
 
 	// all additional non-named cli arguments are interpreted as targets
 	for _, target := range flag.Args() {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		_, _ = fmt.Fprintf(tempInput, "%s\n", target)
 	}
 
@@ -179,6 +368,9 @@ func (r *Runner) preProcessTargets(ctx context.Context) error {
 
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if r.options.Stream && r.streamClosed.Load() {
+		return errStreamClosed
 	}
 
 	wg := sizedwaitgroup.New(r.options.Threads)
@@ -213,11 +405,15 @@ func (r *Runner) preProcessTargets(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// sendStreamTarget sends a target to the scan, unless ctx is done earlier
+// sendStreamTarget sends a target to the scan, unless ctx is done earlier or the
+// stream was already closed.
 func (r *Runner) sendStreamTarget(ctx context.Context, target Target) error {
 	// select picks randomly when more than one case is ready
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if r.streamClosed.Load() {
+		return errStreamClosed
 	}
 
 	select {

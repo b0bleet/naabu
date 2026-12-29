@@ -96,24 +96,20 @@ func main() {
 	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(c)
 
-	onInterrupt := func() {
-		// Try to save resume config if needed
-		if options.ResumeCfg != nil && options.ResumeCfg.ShouldSaveResume() {
-			gologger.Info().Msgf("Creating resume file: %s\n", runner.DefaultResumeFilePath())
-			if err := options.ResumeCfg.SaveResumeConfig(); err != nil {
-				gologger.Error().Msgf("Couldn't create resume file: %s\n", err)
-			}
-		}
-
-		naabuRunner.ShowScanResultOnExit()
-
-		if err := naabuRunner.Close(); err != nil {
-			gologger.Error().Msgf("Couldn't close runner: %s\n", err)
-		}
+	// Once interrupted, the default behavior of the signals is restored: another one
+	// terminates the process right away, without waiting for the cleanup.
+	interrupt := func() {
+		signal.Stop(c)
+		cancel()
+	}
+	onInterrupt := func(stopped bool) {
+		interruptCleanup(stopped, options, naabuRunner)
 	}
 
 	// Start enumeration
-	err, interrupted := runWithSignalHandler(ctx, cancel, c, shutdownWaitTimeout, naabuRunner.RunEnumeration, onInterrupt, os.Exit)
+	err, interrupted := runWithSignalHandler(ctx, interrupt, c, shutdownWaitTimeout, naabuRunner.RunEnumeration, onInterrupt, os.Exit)
+	// Nobody handles the signals anymore, they must be able to interrupt what follows
+	signal.Stop(c)
 	if interrupted {
 		return
 	}
@@ -132,11 +128,36 @@ func main() {
 	}()
 }
 
+// interruptCleanup saves the progress of an interrupted enumeration, then it shows
+// the results found so far and closes the runner. The latter only happens if the
+// enumeration stopped, as it would be still using both of them otherwise.
+func interruptCleanup(stopped bool, options *runner.Options, naabuRunner *runner.Runner) {
+	// Try to save resume config if needed, it can be used concurrently
+	if options != nil && options.ResumeCfg != nil && options.ResumeCfg.ShouldSaveResume() {
+		gologger.Info().Msgf("Creating resume file: %s\n", runner.DefaultResumeFilePath())
+		if err := options.ResumeCfg.SaveResumeConfig(); err != nil {
+			gologger.Error().Msgf("Couldn't create resume file: %s\n", err)
+		}
+	}
+
+	if !stopped || naabuRunner == nil {
+		return
+	}
+
+	naabuRunner.ShowScanResultOnExit()
+
+	if err := naabuRunner.Close(); err != nil {
+		gologger.Error().Msgf("Couldn't close runner: %s\n", err)
+	}
+}
+
 // runWithSignalHandler runs the enumeration until it completes, returning its
 // error, or until a signal is received. In the latter case the enumeration is
-// cancelled and given up to timeout to stop, so that onInterrupt doesn't handle
-// the results while they are still being used, then exit is called. It only
-// returns that the enumeration was interrupted if exit does, as in the tests.
+// cancelled and given up to timeout to stop, then onInterrupt is called, with
+// whether it did, followed by exit. It only returns that the enumeration was
+// interrupted if exit does, as in the tests.
+//
+// Closing sigCh means that no signals will be received, the enumeration goes on.
 //
 // The outcome is decided here, by a single goroutine, and ctx is only cancelled
 // after a signal was chosen: an enumeration that returns because of that can't be
@@ -147,7 +168,7 @@ func runWithSignalHandler(
 	sigCh <-chan os.Signal,
 	timeout time.Duration,
 	run func(context.Context) error,
-	onInterrupt func(),
+	onInterrupt func(stopped bool),
 	exit func(int),
 ) (err error, interrupted bool) {
 	var runErr error // only read once enumDone is closed
@@ -161,7 +182,12 @@ func runWithSignalHandler(
 	select {
 	case <-enumDone:
 		return runErr, false
-	case sig = <-sigCh:
+	case received, ok := <-sigCh:
+		if !ok {
+			<-enumDone
+			return runErr, false
+		}
+		sig = received
 	}
 
 	// select picks randomly when both are ready: if the enumeration completed, its
@@ -177,15 +203,23 @@ func runWithSignalHandler(
 	// Cancel context to stop ongoing tasks
 	cancel()
 
+	stopped := false
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case <-enumDone:
+		stopped = true
 	case <-timer.C:
-		gologger.Warning().Msgf("The scan did not stop within %s, exiting anyway\n", timeout)
+		// it might have stopped at the same time
+		select {
+		case <-enumDone:
+			stopped = true
+		default:
+			gologger.Warning().Msgf("The scan did not stop within %s, exiting without its results\n", timeout)
+		}
 	}
 
-	onInterrupt()
+	onInterrupt(stopped)
 	exit(1)
 	return nil, true
 }

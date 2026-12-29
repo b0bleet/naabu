@@ -94,6 +94,10 @@ type Scanner struct {
 	stream               bool
 	ListenHandler        *ListenHandler
 	OnReceive            result.ResultFn
+
+	workersMu     sync.Mutex // guards the fields below
+	workersCancel context.CancelFunc
+	workersWg     sync.WaitGroup
 }
 
 // PkgSend is a TCP package
@@ -194,17 +198,55 @@ acquire:
 
 // Close the scanner and terminate all workers
 func (s *Scanner) Close() error {
-	s.ListenHandler.Busy = false
-	s.ListenHandler = nil
+	// they use the handler until they return
+	s.StopWorkers()
+
+	if s.ListenHandler != nil {
+		s.ListenHandler.Busy = false
+		s.ListenHandler = nil
+	}
 
 	return nil
 }
 
-// StartWorkers of the scanner
+// StartWorkers of the scanner, replacing the ones already running, if any. They
+// run until ctx is done or StopWorkers is called.
 func (s *Scanner) StartWorkers(ctx context.Context) {
-	go s.ICMPResultWorker(ctx)
-	go s.TCPResultWorker(ctx)
-	go s.UDPResultWorker(ctx)
+	s.workersMu.Lock()
+	defer s.workersMu.Unlock()
+
+	// nobody else could stop them once their cancel function is replaced
+	if s.workersCancel != nil {
+		s.workersCancel()
+	}
+
+	workerCtx, cancel := context.WithCancel(ctx)
+	s.workersCancel = cancel
+
+	workers := []func(context.Context){s.ICMPResultWorker, s.TCPResultWorker, s.UDPResultWorker}
+	s.workersWg.Add(len(workers))
+	for _, worker := range workers {
+		go func() {
+			defer s.workersWg.Done()
+			worker(workerCtx)
+		}()
+	}
+}
+
+// StopWorkers terminates the workers and waits for them to return: the scanner is
+// not being used by any of them afterwards. It does nothing if there are none.
+//
+// It must not be called by OnReceive, which is executed by the workers.
+func (s *Scanner) StopWorkers() {
+	// held while waiting too, workers can't be started in the meantime
+	s.workersMu.Lock()
+	defer s.workersMu.Unlock()
+
+	if s.workersCancel != nil {
+		s.workersCancel()
+		s.workersCancel = nil
+	}
+	s.workersWg.Wait()
 }
 
 // EnqueueICMP outgoing ICMP packets

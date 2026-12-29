@@ -13,6 +13,20 @@ import (
 )
 
 func (r *Runner) handleNmap() error {
+	return r.handleNmapContext(context.Background())
+}
+
+// handleNmapContext runs nmap, if requested, on the ports found and integrates its
+// results. If ctx is done nmap is killed and its results are discarded: nil is
+// returned in that case, it's up to the caller to check ctx.
+func (r *Runner) handleNmapContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	// Only run nmap if custom CLI arguments are provided
 	if r.options.NmapCLI == "" {
 		return nil
@@ -48,6 +62,10 @@ func (r *Runner) handleNmap() error {
 	}
 
 	for rangeIndex, rang := range ranges {
+		if ctx.Err() != nil {
+			return nil
+		}
+
 		if len(rang) == 0 {
 			continue
 		}
@@ -120,7 +138,7 @@ func (r *Runner) handleNmap() error {
 		gologger.Info().Msgf("Using custom nmap arguments: %s", strings.Join(filteredArgs, " "))
 
 		// Create nmap scanner
-		scanner, err := nmap.NewScanner(context.TODO(), scannerOptions...)
+		scanner, err := nmap.NewScanner(ctx, scannerOptions...)
 		if err != nil {
 			gologger.Error().Msgf("Could not create nmap scanner: %s", err)
 			continue
@@ -132,6 +150,10 @@ func (r *Runner) handleNmap() error {
 
 		// Run the scan
 		result, warnings, err := scanner.Run()
+		// it was killed, or its results came too late
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err != nil {
 			gologger.Error().Msgf("Could not run nmap scan: %s", err)
 			continue
