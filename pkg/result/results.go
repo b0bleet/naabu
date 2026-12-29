@@ -88,7 +88,9 @@ func (r *Result) GetIPsPorts() chan *HostResult {
 
 		for ip, ports := range r.ipPorts {
 			confidenceLevel := confidence.Normal
-			if r.HasSkipped(ip) {
+			// HasSkipped would acquire the read lock again, which deadlocks if a
+			// writer is waiting
+			if _, ok := r.skipped[ip]; ok {
 				confidenceLevel = confidence.Low
 			}
 
@@ -208,6 +210,23 @@ func (r *Result) HasSkipped(ip string) bool {
 
 	_, ok := r.skipped[ip]
 	return ok
+}
+
+// Replace the results with the ones of other, which must not be used afterwards
+func (r *Result) Replace(other *Result) {
+	if other == nil || other == r {
+		return
+	}
+
+	// the locks are never held together, there is no order to respect
+	other.RLock()
+	ipPorts, ips, skipped := other.ipPorts, other.ips, other.skipped
+	other.RUnlock()
+
+	r.Lock()
+	defer r.Unlock()
+
+	r.ipPorts, r.ips, r.skipped = ipPorts, ips, skipped
 }
 
 // UpdateHostOS updates the OS info for a given IP in the results

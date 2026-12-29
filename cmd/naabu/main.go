@@ -120,7 +120,13 @@ func main() {
 	}()
 
 	// Start enumeration
-	if err := naabuRunner.RunEnumeration(ctx); err != nil {
+	err = naabuRunner.RunEnumeration(ctx)
+	if ctx.Err() != nil {
+		// Interrupted, the signal handler saves the resume progress and exits. This
+		// comes before the error, which would exit while the file is being written.
+		select {}
+	}
+	if err != nil {
 		gologger.Fatal().Msgf("Could not run enumeration: %s\n", err)
 	}
 

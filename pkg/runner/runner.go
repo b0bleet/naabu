@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"math/big"
 	"net"
 	"net/http"
@@ -13,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/Mzack9999/gcache"
@@ -32,7 +32,6 @@ import (
 	"github.com/projectdiscovery/naabu/v2/pkg/scan"
 	"github.com/projectdiscovery/naabu/v2/pkg/utils/limits"
 	"github.com/projectdiscovery/networkpolicy"
-	"github.com/projectdiscovery/ratelimit"
 	"github.com/projectdiscovery/retryablehttp-go"
 	"github.com/projectdiscovery/uncover/sources/agent/shodanidb"
 	fileutil "github.com/projectdiscovery/utils/file"
@@ -47,7 +46,7 @@ type Runner struct {
 	options       *Options
 	targetsFile   string
 	scanner       *scan.Scanner
-	limiter       *ratelimit.Limiter
+	limiter       rateLimiter
 	wgscan        sizedwaitgroup.SizedWaitGroup
 	dnsclient     *dnsx.DNSX
 	stats         *clistats.Statistics
@@ -297,7 +296,23 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 	}
 
 	if r.options.Stream {
-		go r.Load() //nolint
+		loaded := make(chan struct{})
+		go func() {
+			defer close(loaded)
+			r.Load() //nolint
+		}()
+		// Nobody receives the targets left once the scan is over, discard them as
+		// Load would block forever otherwise.
+		go func() {
+			<-ctx.Done()
+			for {
+				select {
+				case <-loaded:
+					return
+				case <-r.streamChannel:
+				}
+			}
+		}()
 	} else {
 		err := r.Load()
 		if err != nil {
@@ -310,9 +325,13 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		r.options.Rate = limits.RateLimitWithProxy(r.options.Rate)
 	}
 
+	if r.options.Rate <= 0 {
+		r.options.Rate = 1
+	}
+
 	// Scan workers
-	r.wgscan = sizedwaitgroup.New(r.options.Rate)
-	r.limiter = ratelimit.New(context.Background(), uint(r.options.Rate), time.Second)
+	r.wgscan = sizedwaitgroup.New(scanConcurrency(r.options.Rate))
+	r.limiter = newRateLimiter(ctx, r.options.Rate)
 
 	shouldDiscoverHosts := r.options.shouldDiscoverHosts()
 	shouldUseRawPackets := r.options.shouldUseRawPackets()
@@ -328,23 +347,31 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		}
 
 		discoverCidr := func(cidr *net.IPNet) {
-			ipStream, _ := mapcidr.IPAddressesAsStream(cidr.String())
-			for ip := range ipStream {
+			for ip := range cidrIPs(cidr) {
+				if ctx.Err() != nil {
+					break
+				}
 				if r.excludedIpsNP == nil || r.excludedIpsNP.ValidateAddress(ip) {
-					r.handleHostDiscovery(ip)
+					r.handleHostDiscovery(ctx, ip)
 				}
 			}
 		}
 
 		for _, target4 := range targetsV4 {
+			if ctx.Err() != nil {
+				break
+			}
 			discoverCidr(target4)
 		}
 		for _, target6 := range targetsv6 {
+			if ctx.Err() != nil {
+				break
+			}
 			discoverCidr(target6)
 		}
 
 		if r.options.WarmUpTime > 0 {
-			time.Sleep(time.Duration(r.options.WarmUpTime) * time.Second)
+			sleepContext(ctx, time.Duration(r.options.WarmUpTime)*time.Second)
 		}
 
 		// check if we should stop here or continue with full scan
@@ -378,14 +405,17 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 			return true
 		}
 
-		for target := range r.streamChannel {
+		for target, ok := r.nextTarget(ctx); ok; target, ok = r.nextTarget(ctx) {
 			if err := r.scanner.IPRanger.Add(target.Cidr); err != nil {
 				gologger.Warning().Msgf("Couldn't track %s in scan results: %s\n", target, err)
 			}
-			if ipStream, err := mapcidr.IPAddressesAsStream(target.Cidr); err == nil {
-				for ip := range ipStream {
+			if _, cidr, err := net.ParseCIDR(target.Cidr); err == nil {
+				for ip := range cidrIPs(cidr) {
+					if ctx.Err() != nil {
+						break
+					}
 					for _, port := range r.scanner.Ports {
-						if !handleStreamIp(ip, port) {
+						if ctx.Err() != nil || !handleStreamIp(ip, port) {
 							break
 						}
 					}
@@ -403,12 +433,18 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		// create retryablehttp instance
 		httpClient := retryablehttp.NewClient(retryablehttp.DefaultOptionsSingle)
 		r.scanner.ListenHandler.Phase.Set(scan.Scan)
-		for target := range r.streamChannel {
+		for target, ok := r.nextTarget(ctx); ok; target, ok = r.nextTarget(ctx) {
 			if err := r.scanner.IPRanger.Add(target.Cidr); err != nil {
 				gologger.Warning().Msgf("Couldn't track %s in scan results: %s\n", target, err)
 			}
-			ipStream, _ := mapcidr.IPAddressesAsStream(target.Cidr)
-			for ip := range ipStream {
+			_, cidr, err := net.ParseCIDR(target.Cidr)
+			if err != nil {
+				continue
+			}
+			for ip := range cidrIPs(cidr) {
+				if ctx.Err() != nil {
+					break
+				}
 				r.wgscan.Add()
 				go func(ip string) {
 					defer r.wgscan.Done()
@@ -420,7 +456,10 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 						gologger.Warning().Msgf("Couldn't create http request for %s: %s\n", ip, err)
 						return
 					}
-					r.limiter.Take()
+					request = request.WithContext(ctx)
+					if !r.takeToken(ctx) {
+						return
+					}
 					response, err := httpClient.Do(request)
 					if err != nil {
 						gologger.Warning().Msgf("Couldn't retrieve http response for %s: %s\n", ip, err)
@@ -467,6 +506,10 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 
 		// Validate the hosts if the user has asked for second step validation
 		if r.options.Verify {
+			// the ports found so far must not be reported without being verified
+			if ctx.Err() != nil {
+				return nil
+			}
 			r.ConnectVerification()
 		}
 
@@ -517,6 +560,15 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 			}
 		}
 
+		// A resumed scan starts from the saved index: it must only be advanced once
+		// the target it refers to was either probed or skipped on purpose.
+		saveProgress := func(index int64) {
+			r.options.ResumeCfg.Lock()
+			defer r.options.ResumeCfg.Unlock()
+
+			r.options.ResumeCfg.Index = index
+		}
+
 		// Retries are performed regardless of the previous scan results due to network unreliability
 		for currentRetry := 0; currentRetry < r.options.Retries; currentRetry++ {
 			if currentRetry < r.options.ResumeCfg.Retry {
@@ -540,6 +592,10 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 
 			b := blackrock.New(int64(Range), currentSeed)
 			for index := int64(0); index < int64(Range); index++ {
+				if ctx.Err() != nil {
+					break
+				}
+
 				xxx := b.Shuffle(index)
 				ipIndex := xxx / int64(portsCount)
 				portIndex := int(xxx % int64(portsCount))
@@ -559,27 +615,36 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 					continue
 				}
 
-				// resume cfg logic
-				r.options.ResumeCfg.Lock()
-				r.options.ResumeCfg.Index = index
-				r.options.ResumeCfg.Unlock()
-
 				if r.scanner.ScanResults.HasSkipped(ip) {
+					saveProgress(index)
 					continue
 				}
 				if r.options.PortThreshold > 0 && r.scanner.ScanResults.GetPortCount(ip) >= r.options.PortThreshold {
 					hosts, _ := r.scanner.IPRanger.GetHostsByIP(ip)
 					gologger.Info().Msgf("Skipping %s %v, Threshold reached \n", ip, hosts)
 					r.scanner.ScanResults.AddSkipped(ip)
+					saveProgress(index)
 					continue
 				}
 
 				// connect scan
 				if shouldUseRawPackets {
 					r.RawSocketEnumeration(ctx, ip, port)
-				} else {
+					// the packet might not have been sent
+					if ctx.Err() != nil {
+						break
+					}
+					saveProgress(index)
+				} else if r.shouldProbe(ip, port) {
 					r.wgscan.Add()
-					go r.handleHostPort(ctx, ip, payload, port)
+					if !r.takeToken(ctx) {
+						r.wgscan.Done()
+						break
+					}
+					saveProgress(index)
+					go r.connectHostPort(ip, payload, port)
+				} else {
+					saveProgress(index)
 				}
 				if r.options.EnableProgressBar {
 					r.stats.IncrementCounter("packets", 1)
@@ -588,6 +653,10 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 
 			// handle the ip:port combination
 			for _, targetWithPort := range targetsWithPort {
+				if ctx.Err() != nil {
+					break
+				}
+
 				ip, p, err := net.SplitHostPort(targetWithPort)
 				if err != nil {
 					gologger.Debug().Msgf("Skipping %s: %v\n", targetWithPort, err)
@@ -619,6 +688,11 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 
 			r.wgscan.Wait()
 
+			// stop before the resume cfg is reset, as it's saved upon cancellation
+			if ctx.Err() != nil {
+				break
+			}
+
 			r.options.ResumeCfg.Lock()
 			if r.options.ResumeCfg.Seed > 0 {
 				r.options.ResumeCfg.Seed = 0
@@ -635,12 +709,16 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 			warmUpTime = time.Duration(r.options.WarmUpTime) * time.Second
 		}
 
-		time.Sleep(warmUpTime)
+		sleepContext(ctx, warmUpTime)
 
 		r.scanner.ListenHandler.Phase.Set(scan.Done)
 
 		// Validate the hosts if the user has asked for second step validation
 		if r.options.Verify {
+			// the ports found so far must not be reported without being verified
+			if ctx.Err() != nil {
+				return nil
+			}
 			r.ConnectVerification()
 		}
 
@@ -652,6 +730,17 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		// then handle output with enhanced service information
 		r.handleOutput(r.scanner.ScanResults)
 		return nil
+	}
+}
+
+// nextTarget returns the next target to stream, or false if there are no more
+// targets or ctx is done.
+func (r *Runner) nextTarget(ctx context.Context) (Target, bool) {
+	select {
+	case <-ctx.Done():
+		return Target{}, false
+	case target, ok := <-r.streamChannel:
+		return target, ok
 	}
 }
 
@@ -771,38 +860,81 @@ func (r *Runner) PickSubnetIP(network *net.IPNet, index int64) string {
 	return ip.String()
 }
 
+// cidrIPs iterates over all the ips of a network. Unlike the streams of mapcidr,
+// it doesn't leak a goroutine if the iteration is interrupted.
+func cidrIPs(network *net.IPNet) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for ip := network.IP; network.Contains(ip); {
+			if !yield(ip.String()) {
+				return
+			}
+			next := mapcidr.GetNextIP(ip)
+			// there is nothing after the highest address
+			if next.Equal(ip) {
+				return
+			}
+			ip = next
+		}
+	}
+}
+
 func (r *Runner) PickPort(index int) *port.Port {
 	return r.scanner.Ports[index]
 }
 
+// rateInterval returns the time between two tokens in order to release at most
+// rate tokens per second. Rates that are not positive are treated as one.
+func rateInterval(rate int) time.Duration {
+	if rate <= 0 {
+		return time.Second
+	}
+
+	perSecond := time.Duration(rate)
+	// one nanosecond is the shortest possible interval
+	if perSecond >= time.Second {
+		return time.Nanosecond
+	}
+
+	// round up, truncating would exceed the configured rate
+	return (time.Second + perSecond - 1) / perSecond
+}
+
 func (r *Runner) ConnectVerification() {
-	r.scanner.ListenHandler.Phase.Set(scan.Scan)
-	var swg sync.WaitGroup
-	limiter := ratelimit.New(context.Background(), uint(r.options.Rate), time.Second)
+	// late responses must not add unverified ports to the results
+	r.scanner.ListenHandler.Phase.Set(scan.Done)
+	limiter := newRateLimiter(context.Background(), r.options.Rate)
 	defer limiter.Stop()
+
+	// collect the hosts upfront, the scan results are locked while iterating
+	var hostResults []*result.HostResult
+	for hostResult := range r.scanner.ScanResults.GetIPsPorts() {
+		// skip low confidence
+		if hostResult.Confidence == confidence.Low {
+			continue
+		}
+		hostResults = append(hostResults, hostResult)
+	}
 
 	verifiedResult := result.NewResult()
 
-	for hostResult := range r.scanner.ScanResults.GetIPsPorts() {
-		limiter.Take()
-
-		swg.Add(1)
+	swg := sizedwaitgroup.New(scanConcurrency(r.options.Rate))
+	for _, hostResult := range hostResults {
+		swg.Add()
 		go func(hostResult *result.HostResult) {
 			defer swg.Done()
 
-			// skip low confidence
-			if hostResult.Confidence == confidence.Low {
-				return
+			var verifiedPorts []*port.Port
+			for _, p := range hostResult.Ports {
+				limiter.Take()
+				verifiedPorts = append(verifiedPorts, r.scanner.ConnectVerify(hostResult.IP, []*port.Port{p})...)
 			}
-
-			results := r.scanner.ConnectVerify(hostResult.IP, hostResult.Ports)
-			verifiedResult.SetPorts(hostResult.IP, results)
+			verifiedResult.SetPorts(hostResult.IP, verifiedPorts)
 		}(hostResult)
 	}
 
 	swg.Wait()
 
-	r.scanner.ScanResults = verifiedResult
+	r.scanner.ScanResults.Replace(verifiedResult)
 }
 
 func (r *Runner) BackgroundWorkers(ctx context.Context) {
@@ -810,7 +942,7 @@ func (r *Runner) BackgroundWorkers(ctx context.Context) {
 }
 
 func (r *Runner) RawSocketHostDiscovery(ip string) {
-	r.handleHostDiscovery(ip)
+	r.handleHostDiscovery(context.Background(), ip)
 }
 
 func (r *Runner) RawSocketEnumeration(ctx context.Context, ip string, p *port.Port) {
@@ -828,7 +960,11 @@ func (r *Runner) RawSocketEnumeration(ctx context.Context, ip string, p *port.Po
 			return
 		}
 
-		r.limiter.Take()
+		// the scan might have been cancelled while waiting
+		if !r.takeToken(ctx) {
+			return
+		}
+
 		switch p.Protocol {
 		case protocol.TCP:
 			r.scanner.EnqueueTCP(ip, scan.Syn, p)
@@ -854,40 +990,53 @@ func (r *Runner) canIScanIfCDN(host string, port *port.Port) bool {
 	return port.Port == 80 || port.Port == 443
 }
 
+// shouldProbe checks if a port is neither excluded nor already known to be open
+func (r *Runner) shouldProbe(host string, p *port.Port) bool {
+	// performs cdn scan exclusions checks
+	if !r.canIScanIfCDN(host, p) {
+		gologger.Debug().Msgf("Skipping cdn target: %s:%d\n", host, p.Port)
+		return false
+	}
+
+	return !r.scanner.ScanResults.IPHasPort(host, p)
+}
+
+// handleHostPort waits for a token and connects to a port, unless ctx is done
+// earlier. It releases the slot of wgscan acquired by the caller.
 func (r *Runner) handleHostPort(ctx context.Context, host, payload string, p *port.Port) {
+	if ctx.Err() != nil || !r.shouldProbe(host, p) || !r.takeToken(ctx) {
+		r.wgscan.Done()
+		return
+	}
+
+	r.connectHostPort(host, payload, p)
+}
+
+// connectHostPort connects to a port, the caller must have acquired a slot of
+// wgscan, released here, and taken a token.
+//
+// It deliberately doesn't give up if the scan was cancelled after the token was
+// granted: the progress already includes this port, resuming would skip it.
+func (r *Runner) connectHostPort(host, payload string, p *port.Port) {
 	defer r.wgscan.Done()
 
-	select {
-	case <-ctx.Done():
-		return
-	default:
-		// performs cdn scan exclusions checks
-		if !r.canIScanIfCDN(host, p) {
-			gologger.Debug().Msgf("Skipping cdn target: %s:%d\n", host, p.Port)
+	open, err := r.scanner.ConnectPort(host, payload, p, r.options.GetTimeout())
+	if open && err == nil {
+		r.scanner.ScanResults.AddPort(host, p)
+		// ignore OnReceive when verification is enabled
+		if r.options.Verify {
 			return
 		}
-
-		if r.scanner.ScanResults.IPHasPort(host, p) {
-			return
-		}
-
-		r.limiter.Take()
-		open, err := r.scanner.ConnectPort(host, payload, p, r.options.GetTimeout())
-		if open && err == nil {
-			r.scanner.ScanResults.AddPort(host, p)
-			// ignore OnReceive when verification is enabled
-			if r.options.Verify {
-				return
-			}
-			if r.scanner.OnReceive != nil {
-				r.scanner.OnReceive(&result.HostResult{IP: host, Ports: []*port.Port{p}})
-			}
+		if r.scanner.OnReceive != nil {
+			r.scanner.OnReceive(&result.HostResult{IP: host, Ports: []*port.Port{p}})
 		}
 	}
 }
 
-func (r *Runner) handleHostDiscovery(host string) {
-	r.limiter.Take()
+func (r *Runner) handleHostDiscovery(ctx context.Context, host string) {
+	if !r.takeToken(ctx) {
+		return
+	}
 	// Pings
 	// - Icmp Echo Request
 	if r.options.IcmpEchoRequestProbe {
