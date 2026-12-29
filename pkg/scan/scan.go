@@ -94,6 +94,10 @@ type Scanner struct {
 	stream               bool
 	ListenHandler        *ListenHandler
 	OnReceive            result.ResultFn
+
+	workersMu     sync.Mutex
+	workersCancel context.CancelFunc
+	workersWg     sync.WaitGroup
 }
 
 // PkgSend is a TCP package
@@ -192,19 +196,84 @@ acquire:
 	return scanner, err
 }
 
-// Close the scanner and terminate all workers
+// Close the scanner and terminate all workers. It can be called multiple times,
+// also concurrently.
+//
+// It waits for the workers to exit before releasing the handler, so it must not
+// be called from inside an OnReceive callback: the callback runs on a worker
+// goroutine, which would wait for itself forever.
 func (s *Scanner) Close() error {
-	s.ListenHandler.Busy = false
-	s.ListenHandler = nil
+	s.workersMu.Lock()
+	defer s.workersMu.Unlock()
+
+	if s.workersCancel != nil {
+		s.workersCancel()
+		s.workersCancel = nil
+	}
+	s.workersWg.Wait()
+
+	if s.ListenHandler != nil {
+		s.ListenHandler.Busy = false
+		s.ListenHandler = nil
+	}
 
 	return nil
 }
 
-// StartWorkers of the scanner
+// StartWorkers of the scanner. They run until ctx is done, StopWorkers or Close.
+//
+// Workers that are already running are replaced: they are stopped and waited for
+// first, so like StopWorkers it must not be called from inside an OnReceive
+// callback. Nothing is started if the scanner has no handler.
 func (s *Scanner) StartWorkers(ctx context.Context) {
-	go s.ICMPResultWorker(ctx)
-	go s.TCPResultWorker(ctx)
-	go s.UDPResultWorker(ctx)
+	s.workersMu.Lock()
+	defer s.workersMu.Unlock()
+
+	if s.workersCancel != nil {
+		s.workersCancel()
+		s.workersCancel = nil
+		s.workersWg.Wait()
+	}
+
+	if s.ListenHandler == nil {
+		return
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	s.workersCancel = cancel
+
+	s.workersWg.Add(3)
+	go func() {
+		defer s.workersWg.Done()
+		s.ICMPResultWorker(workerCtx)
+	}()
+	go func() {
+		defer s.workersWg.Done()
+		s.TCPResultWorker(workerCtx)
+	}()
+	go func() {
+		defer s.workersWg.Done()
+		s.UDPResultWorker(workerCtx)
+	}()
+}
+
+// StopWorkers launched by StartWorkers and wait for them to exit. The handler is
+// kept, so the workers can be started again.
+//
+// It must not be called from inside an OnReceive callback: the callback runs on
+// a worker goroutine, which would wait for itself forever.
+func (s *Scanner) StopWorkers() {
+	s.workersMu.Lock()
+	defer s.workersMu.Unlock()
+
+	if s.workersCancel != nil {
+		s.workersCancel()
+		s.workersCancel = nil
+	}
+	s.workersWg.Wait()
 }
 
 // EnqueueICMP outgoing ICMP packets
@@ -250,12 +319,18 @@ func (s *Scanner) EnqueueUDP(ip string, ports ...*port.Port) {
 
 // ICMPResultWorker handles ICMP responses (used only during probes)
 func (s *Scanner) ICMPResultWorker(ctx context.Context) {
+	// Close resets s.ListenHandler, keep using the one the worker started with
+	handler := s.ListenHandler
+	if handler == nil {
+		return
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case ip := <-s.ListenHandler.HostDiscoveryChan:
-			if s.ListenHandler.Phase.Is(HostDiscovery) {
+		case ip := <-handler.HostDiscoveryChan:
+			if handler.Phase.Is(HostDiscovery) {
 				gologger.Debug().Msgf("Received ICMP response from %s\n", ip.ipv4)
 				if ip.ipv4 != "" {
 					s.HostDiscoveryResults.AddIp(ip.ipv4)
@@ -270,11 +345,17 @@ func (s *Scanner) ICMPResultWorker(ctx context.Context) {
 
 // TCPResultWorker handles probes and scan results
 func (s *Scanner) TCPResultWorker(ctx context.Context) {
+	// Close resets s.ListenHandler, keep using the one the worker started with
+	handler := s.ListenHandler
+	if handler == nil {
+		return
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case ip := <-s.ListenHandler.TcpChan:
+		case ip := <-handler.TcpChan:
 			srcIP4WithPort := net.JoinHostPort(ip.ipv4, ip.port.String())
 			srcIP6WithPort := net.JoinHostPort(ip.ipv6, ip.port.String())
 			isIPInRange := s.IPRanger.ContainsAny(srcIP4WithPort, srcIP6WithPort, ip.ipv4, ip.ipv6)
@@ -292,7 +373,7 @@ func (s *Scanner) TCPResultWorker(ctx context.Context) {
 					s.OnReceive(&result.HostResult{IP: ip.ipv6, Ports: singlePort})
 				}
 			}
-			if s.ListenHandler.Phase.Is(HostDiscovery) {
+			if handler.Phase.Is(HostDiscovery) {
 				gologger.Debug().Msgf("Received Transport (TCP|UDP) probe response from ipv4:%s ipv6:%s port:%d\n", ip.ipv4, ip.ipv6, ip.port.Port)
 				if ip.ipv4 != "" {
 					s.HostDiscoveryResults.AddIp(ip.ipv4)
@@ -300,7 +381,7 @@ func (s *Scanner) TCPResultWorker(ctx context.Context) {
 				if ip.ipv6 != "" {
 					s.HostDiscoveryResults.AddIp(ip.ipv6)
 				}
-			} else if s.ListenHandler.Phase.Is(Scan) || s.stream {
+			} else if handler.Phase.Is(Scan) || s.stream {
 				gologger.Debug().Msgf("Received Transport (TCP) scan response from ipv4:%s ipv6:%s port:%d\n", ip.ipv4, ip.ipv6, ip.port.Port)
 				if ip.ipv4 != "" {
 					s.ScanResults.AddPort(ip.ipv4, ip.port)
@@ -315,11 +396,17 @@ func (s *Scanner) TCPResultWorker(ctx context.Context) {
 
 // UDPResultWorker handles probes and scan results
 func (s *Scanner) UDPResultWorker(ctx context.Context) {
+	// Close resets s.ListenHandler, keep using the one the worker started with
+	handler := s.ListenHandler
+	if handler == nil {
+		return
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case ip := <-s.ListenHandler.UdpChan:
+		case ip := <-handler.UdpChan:
 			srcIP4WithPort := net.JoinHostPort(ip.ipv4, ip.port.String())
 			srcIP6WithPort := net.JoinHostPort(ip.ipv6, ip.port.String())
 			isIPInRange := s.IPRanger.ContainsAny(srcIP4WithPort, srcIP6WithPort, ip.ipv4, ip.ipv6)
@@ -328,7 +415,7 @@ func (s *Scanner) UDPResultWorker(ctx context.Context) {
 				continue
 			}
 
-			if s.ListenHandler.Phase.Is(HostDiscovery) {
+			if handler.Phase.Is(HostDiscovery) {
 				gologger.Debug().Msgf("Received UDP probe response from ipv4:%s ipv6:%s port:%d\n", ip.ipv4, ip.ipv6, ip.port.Port)
 				if ip.ipv4 != "" {
 					s.HostDiscoveryResults.AddIp(ip.ipv4)
@@ -336,7 +423,7 @@ func (s *Scanner) UDPResultWorker(ctx context.Context) {
 				if ip.ipv6 != "" {
 					s.HostDiscoveryResults.AddIp(ip.ipv6)
 				}
-			} else if s.ListenHandler.Phase.Is(Scan) || s.stream {
+			} else if handler.Phase.Is(Scan) || s.stream {
 				gologger.Debug().Msgf("Received Transport (UDP) scan response from from ipv4:%s ipv6:%s port:%d\n", ip.ipv4, ip.ipv6, ip.port.Port)
 				if ip.ipv4 != "" {
 					s.ScanResults.AddPort(ip.ipv4, ip.port)

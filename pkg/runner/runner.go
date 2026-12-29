@@ -293,6 +293,11 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 			}
 		}
 		r.BackgroundWorkers(ctx)
+		// no result must be received once the enumeration is over
+		defer func() {
+			cancel()
+			r.scanner.StopWorkers()
+		}()
 	}
 
 	if r.options.Stream {
@@ -808,8 +813,13 @@ func (r *Runner) ShowScanResultOnExit() {
 	r.handleOutput(r.scanner.ScanResults)
 }
 
-// Close runner instance
+// Close runner instance. It waits for the scanner workers to exit, so it must not
+// be called from inside an OnReceive callback.
 func (r *Runner) Close() error {
+	// the workers use the hosts closed below
+	if r.scanner != nil {
+		r.scanner.StopWorkers()
+	}
 	if err := os.RemoveAll(r.targetsFile); err != nil {
 		return err
 	}
