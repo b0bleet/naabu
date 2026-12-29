@@ -57,17 +57,45 @@ func (r *Runner) loadContext(ctx context.Context) error {
 		r.closeStream()
 		return err
 	}
-	r.targetsFile = targetfile
+	r.setTargetsFile(targetfile)
+	// Nobody needs it once it's processed. If the process is forced to exit earlier,
+	// it's up to who does it to call CleanupTargetsFile.
+	defer func() {
+		if err := r.CleanupTargetsFile(); err != nil {
+			gologger.Error().Msgf("Could not remove temp input: %s\n", err)
+		}
+	}()
 
 	// pre-process all targets (resolves all non fqdn targets to ip address)
-	if err := r.preProcessTargets(ctx); err != nil {
-		if ctx.Err() != nil {
-			return err
-		}
-		gologger.Warning().Msgf("%s\n", err)
-	}
+	return r.preProcessTargets(ctx)
+}
 
-	return nil
+func (r *Runner) setTargetsFile(path string) {
+	r.targetsFileMu.Lock()
+	defer r.targetsFileMu.Unlock()
+
+	r.targetsFile = path
+}
+
+func (r *Runner) getTargetsFile() string {
+	r.targetsFileMu.Lock()
+	defer r.targetsFileMu.Unlock()
+
+	return r.targetsFile
+}
+
+// CleanupTargetsFile removes the temporary file with the merged targets, if any. It can
+// be called at any time, even while the targets are being loaded, and more than once.
+func (r *Runner) CleanupTargetsFile() error {
+	r.targetsFileMu.Lock()
+	path := r.targetsFile
+	r.targetsFile = ""
+	r.targetsFileMu.Unlock()
+
+	if path == "" {
+		return nil
+	}
+	return os.RemoveAll(path)
 }
 
 // closeStream signals that there are no more targets to stream, if in stream mode.
@@ -140,6 +168,9 @@ func copyBlockingInput(ctx context.Context, dst io.Writer, src io.Reader, idleTi
 	// not all the files support deadlines, it depends on what they refer to
 	if d, ok := src.(deadlineReader); ok && d.SetReadDeadline(time.Time{}) == nil {
 		return copyDeadlineInput(ctx, dst, d, idleTimeout)
+	}
+	if handled, err := copyPlatformBlockingInput(ctx, dst, src, idleTimeout); handled {
+		return err
 	}
 	return copyBackgroundInput(ctx, dst, src, idleTimeout)
 }
@@ -352,7 +383,8 @@ func (r *Runner) mergeToFile(ctx context.Context) (filename string, err error) {
 	return tempInput.Name(), nil
 }
 
-// PreProcessTargets adds all the targets of the file created by Load
+// PreProcessTargets adds all the targets of the file with the merged ones. There is no
+// need to call it after Load, which already does it and then removes the file.
 func (r *Runner) PreProcessTargets() error {
 	return r.preProcessTargets(context.Background())
 }
@@ -374,13 +406,14 @@ func (r *Runner) preProcessTargets(ctx context.Context) error {
 	}
 
 	wg := sizedwaitgroup.New(r.options.Threads)
-	f, err := os.Open(r.targetsFile)
+	targetsFile := r.getTargetsFile()
+	f, err := os.Open(targetsFile)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if err := f.Close(); err != nil {
-			gologger.Error().Msgf("Could not close file %s: %s\n", r.targetsFile, err)
+			gologger.Error().Msgf("Could not close file %s: %s\n", targetsFile, err)
 		}
 	}()
 	s := bufio.NewScanner(f)
@@ -402,7 +435,12 @@ func (r *Runner) preProcessTargets(ctx context.Context) error {
 	}
 
 	wg.Wait()
-	return ctx.Err()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// the targets left, e.g. the ones after a line that is too long, were not read
+	return s.Err()
 }
 
 // sendStreamTarget sends a target to the scan, unless ctx is done earlier or the

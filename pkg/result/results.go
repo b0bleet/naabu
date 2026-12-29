@@ -76,29 +76,21 @@ func (r *Result) HasIPS() bool {
 	return len(r.ips) > 0
 }
 
-// GetIpsPorts returns the ips and ports
+// GetIPsPorts returns the ips and ports known at the time of the call. The results are
+// not locked while iterating, which can be interrupted at any time.
 func (r *Result) GetIPsPorts() chan *HostResult {
-	r.RLock()
+	hostResults := r.snapshotIPsPorts()
 
-	out := make(chan *HostResult)
+	// there is room for all of them, to never block if nobody receives them anymore
+	out := make(chan *HostResult, len(hostResults))
 
 	go func() {
 		defer close(out)
-		defer r.RUnlock()
 
-		for ip, ports := range r.ipPorts {
-			confidenceLevel := confidence.Normal
-			// HasSkipped would acquire the read lock again, which deadlocks if a
-			// writer is waiting
-			if _, ok := r.skipped[ip]; ok {
-				confidenceLevel = confidence.Low
-			}
-
-			hostResult := &HostResult{IP: ip, Ports: maps.Values(ports), Confidence: confidenceLevel}
-
+		for _, hostResult := range hostResults {
 			// Perform ARP lookup for private/local network IPs
-			if isPrivateIP(ip) {
-				if macAddr, err := GetMacAddress(ip); err == nil {
+			if isPrivateIP(hostResult.IP) {
+				if macAddr, err := GetMacAddress(hostResult.IP); err == nil {
 					hostResult.MacAddress = macAddr
 				}
 			}
@@ -108,6 +100,25 @@ func (r *Result) GetIPsPorts() chan *HostResult {
 	}()
 
 	return out
+}
+
+// snapshotIPsPorts returns the current ips and ports, without their mac addresses
+func (r *Result) snapshotIPsPorts() []*HostResult {
+	r.RLock()
+	defer r.RUnlock()
+
+	hostResults := make([]*HostResult, 0, len(r.ipPorts))
+	for ip, ports := range r.ipPorts {
+		confidenceLevel := confidence.Normal
+		// HasSkipped would acquire the read lock again, which deadlocks if a writer
+		// is waiting
+		if _, ok := r.skipped[ip]; ok {
+			confidenceLevel = confidence.Low
+		}
+
+		hostResults = append(hostResults, &HostResult{IP: ip, Ports: maps.Values(ports), Confidence: confidenceLevel})
+	}
+	return hostResults
 }
 
 func (r *Result) HasIPsPorts() bool {
@@ -231,10 +242,10 @@ func (r *Result) Replace(other *Result) {
 
 // UpdateHostOS updates the OS info for a given IP in the results
 func (r *Result) UpdateHostOS(ip string, osfp *OSFingerprint) {
+	// all of them are received, the iteration would go on in background otherwise
 	for hostResult := range r.GetIPsPorts() {
 		if hostResult.IP == ip {
 			hostResult.OS = osfp
-			return
 		}
 	}
 }

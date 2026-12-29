@@ -128,23 +128,40 @@ func main() {
 	}()
 }
 
-// interruptCleanup saves the progress of an interrupted enumeration, then it shows
-// the results found so far and closes the runner. The latter only happens if the
-// enumeration stopped, as it would be still using both of them otherwise.
+// interruptCleanup shows the results found so far by an interrupted enumeration, saves
+// its progress and closes the runner. If the enumeration didn't stop it's still using
+// the runner: the results are not shown and only its temporary file is removed.
+//
+// A resumed scan doesn't report the ports found by the interrupted one. If they were
+// not reported by the latter either, the progress is discarded: they would be lost.
 func interruptCleanup(stopped bool, options *runner.Options, naabuRunner *runner.Runner) {
+	if stopped && naabuRunner != nil {
+		naabuRunner.ShowScanResultOnExit()
+	}
+
 	// Try to save resume config if needed, it can be used concurrently
 	if options != nil && options.ResumeCfg != nil && options.ResumeCfg.ShouldSaveResume() {
+		resumeCfg := options.ResumeCfg
+		if !stopped || (naabuRunner != nil && !naabuRunner.ResultsReported()) {
+			gologger.Info().Msgf("The results were not reported, the scan will start over once resumed\n")
+			resumeCfg = runner.NewResumeCfg()
+		}
 		gologger.Info().Msgf("Creating resume file: %s\n", runner.DefaultResumeFilePath())
-		if err := options.ResumeCfg.SaveResumeConfig(); err != nil {
+		if err := resumeCfg.SaveResumeConfig(); err != nil {
 			gologger.Error().Msgf("Couldn't create resume file: %s\n", err)
 		}
 	}
 
-	if !stopped || naabuRunner == nil {
+	if naabuRunner == nil {
 		return
 	}
 
-	naabuRunner.ShowScanResultOnExit()
+	if !stopped {
+		if err := naabuRunner.CleanupTargetsFile(); err != nil {
+			gologger.Error().Msgf("Couldn't remove the temporary file with the targets: %s\n", err)
+		}
+		return
+	}
 
 	if err := naabuRunner.Close(); err != nil {
 		gologger.Error().Msgf("Couldn't close runner: %s\n", err)
@@ -198,9 +215,8 @@ func runWithSignalHandler(
 	default:
 	}
 
-	gologger.Info().Msgf("Received signal: %s, exiting gracefully...\n", sig)
-
-	// Cancel context to stop ongoing tasks
+	// Cancel context to stop ongoing tasks. Nothing is logged until the wait is over, as
+	// that blocks if nobody is reading the logs: it must delay neither of them.
 	cancel()
 
 	stopped := false
@@ -215,8 +231,13 @@ func runWithSignalHandler(
 		case <-enumDone:
 			stopped = true
 		default:
-			gologger.Warning().Msgf("The scan did not stop within %s, exiting without its results\n", timeout)
 		}
+	}
+
+	// warnings are not shown by default
+	gologger.Info().Msgf("Received signal: %s, exiting...\n", sig)
+	if !stopped {
+		gologger.Info().Msgf("The scan did not stop within %s, exiting without reporting results\n", timeout)
 	}
 
 	onInterrupt(stopped)

@@ -3,7 +3,10 @@ package runner
 import (
 	"bufio"
 	"context"
+	"encoding/csv"
+	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"net"
@@ -20,6 +23,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/projectdiscovery/gologger"
+	"github.com/projectdiscovery/gologger/levels"
+	"github.com/projectdiscovery/gologger/writer"
 	"github.com/projectdiscovery/naabu/v2/pkg/port"
 	"github.com/projectdiscovery/naabu/v2/pkg/protocol"
 	"github.com/projectdiscovery/naabu/v2/pkg/result"
@@ -1359,6 +1365,84 @@ func scannedPorts(runner *Runner) []string {
 	return ports
 }
 
+// consoleRecorder is a gologger writer that records what would be printed
+type consoleRecorder struct {
+	mu       sync.Mutex
+	messages map[levels.Level][]string
+}
+
+func (c *consoleRecorder) Write(data []byte, level levels.Level) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.messages[level] = append(c.messages[level], string(data))
+}
+
+// results returns what was printed on the standard output
+func (c *consoleRecorder) results() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return strings.Join(c.messages[levels.LevelSilent], "\n")
+}
+
+// logs returns what was printed on the standard error
+func (c *consoleRecorder) logs() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var logs []string
+	for level, messages := range c.messages {
+		if level != levels.LevelSilent {
+			logs = append(logs, messages...)
+		}
+	}
+	return strings.Join(logs, "\n")
+}
+
+// recordConsole records what is printed with the default verbosity until the end of
+// the test. NewRunner might change the verbosity, it has to be called earlier.
+func recordConsole(t *testing.T) *consoleRecorder {
+	t.Helper()
+
+	recorder := &consoleRecorder{messages: make(map[levels.Level][]string)}
+	gologger.DefaultLogger.SetWriter(recorder)
+	gologger.DefaultLogger.SetMaxLevel(levels.LevelInfo)
+	t.Cleanup(func() {
+		gologger.DefaultLogger.SetWriter(writer.NewCLI())
+		gologger.DefaultLogger.SetMaxLevel(levels.LevelInfo)
+	})
+	return recorder
+}
+
+// newFIFO creates a named pipe. Whoever is still waiting for the other side of it at
+// the end of the test is released.
+func newFIFO(t *testing.T) string {
+	t.Helper()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("requires named pipes to be files")
+	}
+
+	// syscall.Mkfifo is not defined on windows, where this file is compiled too
+	fifo := filepath.Join(t.TempDir(), "test.fifo")
+	output, err := exec.Command("mkfifo", fifo).CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	releaseFIFO(t, fifo)
+	return fifo
+}
+
+// releaseFIFO releases whoever is waiting for the other side of a named pipe at the
+// end of the test.
+func releaseFIFO(t *testing.T, fifo string) {
+	t.Cleanup(func() {
+		_ = os.Chmod(fifo, 0o600)
+		if f, err := os.OpenFile(fifo, os.O_RDWR|syscall.O_NONBLOCK, 0); err == nil {
+			_ = f.Close()
+		}
+	})
+}
+
 // TestRunEnumerationCancelSkipsOutputAndNmap checks that a cancelled enumeration
 // returns without reporting its partial results, no matter the scan mode: that's
 // up to ShowScanResultOnExit, which would otherwise run at the same time.
@@ -1871,45 +1955,305 @@ func TestRunEnumerationCancelVerifyInterruptDoesNotReportUnverified(t *testing.T
 	}
 }
 
+// TestRunEnumerationCancelResultsReported checks that it's possible to know whether
+// the results were shown on exit, and that the user is told if they were not.
+func TestRunEnumerationCancelResultsReported(t *testing.T) {
+	for name, verify := range map[string]bool{"shown": false, "withheld": true} {
+		t.Run(name, func(t *testing.T) {
+			// nothing was verified yet, the enumeration didn't even start
+			runner, _ := newVerificationRunner(t, 10, "80")
+			runner.options.Verify = verify
+			console := recordConsole(t)
+
+			// checked at runtime for the other tests to not depend on it
+			reporter, ok := any(runner).(interface{ ResultsReported() bool })
+			if assert.True(t, ok, "ResultsReported is not implemented") {
+				assert.False(t, reporter.ResultsReported(), "nothing was reported yet")
+			}
+
+			showResultsOnExit(t, runner)
+
+			if ok {
+				assert.Equal(t, !verify, reporter.ResultsReported())
+			}
+			if verify {
+				assert.Contains(t, strings.ToLower(console.logs()), "verif",
+					"the lack of results is not explained with the default verbosity")
+			}
+		})
+	}
+}
+
+// TestRunEnumerationCancelOutputAtomicOnBlockedOnResult checks that the output file
+// is only replaced once it's complete: the process might be forced to exit while the
+// results are being reported, as OnResult can take an arbitrary amount of time.
+func TestRunEnumerationCancelOutputAtomicOnBlockedOnResult(t *testing.T) {
+	const sentinel = "sentinel\n"
+
+	// newOutputRunner returns a runner which already found a port of each host
+	newOutputRunner := func(t *testing.T, options *Options, hosts []string) (runner *Runner, expected []string) {
+		t.Helper()
+
+		options.Host = hosts
+		options.Ports = "80" // never probed, it's already known to be open
+		options.ScanType = ConnectScan
+		options.Rate = 100
+		options.Retries = 1
+		options.WarmUpTime = 1
+		options.SkipHostDiscovery = true
+		options.Timeout = 2 * time.Second
+		options.Silent = true
+		options.OnReceive = func(*result.HostResult) {}
+
+		runner, err := NewRunner(options)
+		require.NoError(t, err)
+		for _, host := range hosts {
+			runner.scanner.ScanResults.AddPort(host, &port.Port{Port: 80, Protocol: protocol.TCP})
+			expected = append(expected, net.JoinHostPort(host, "80"))
+		}
+		return runner, expected
+	}
+
+	tests := []struct {
+		name     string
+		hosts    []string
+		existing bool // whether there is already an output file
+		cancel   bool // whether the scan is cancelled while it's blocked
+	}{
+		{name: "single_host", hosts: []string{"127.0.0.1"}, existing: true},
+		{name: "single_host_new_file", hosts: []string{"127.0.0.1"}},
+		{name: "multi_host", hosts: []string{"127.0.0.1", "127.0.0.2", "127.0.0.3"}, existing: true},
+		{name: "multi_host_cancelled", hosts: []string{"127.0.0.1", "127.0.0.2", "127.0.0.3"}, existing: true, cancel: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			options := &Options{}
+			report := trackReport(t, options)
+			if tt.existing {
+				require.NoError(t, os.WriteFile(report.output, []byte(sentinel), 0o600))
+			}
+			entered, release := make(chan string, len(tt.hosts)), make(chan struct{})
+			defer close(release)
+			options.OnResult = func(hostResult *result.HostResult) {
+				entered <- hostResult.IP
+				<-release
+			}
+			runner, expected := newOutputRunner(t, options, tt.hosts)
+
+			enumeration := startEnumeration(t, context.Background(), runner)
+			var reported []string
+			for range tt.hosts {
+				select {
+				case ip := <-entered:
+					reported = append(reported, ip)
+				case <-time.After(20 * time.Second):
+					require.FailNowf(t, "OnResult not called", "only %v were reported", reported)
+				}
+				if tt.cancel {
+					enumeration.cancel()
+				}
+
+				if tt.existing {
+					output, err := os.ReadFile(report.output)
+					require.NoError(t, err, "the existing output file was removed")
+					assert.Equal(t, sentinel, string(output),
+						"the output file was changed while reporting host %d of %d", len(reported), len(tt.hosts))
+				} else {
+					assert.NoFileExists(t, report.output, "the output file was created before being complete")
+				}
+				release <- struct{}{}
+			}
+			enumeration.wait(t)
+
+			assert.ElementsMatch(t, tt.hosts, reported, "OnResult must be called once for each host")
+			output, err := os.ReadFile(report.output)
+			require.NoError(t, err, "the output file must be written")
+			assert.ElementsMatch(t, expected, strings.Fields(string(output)))
+
+			files, err := os.ReadDir(filepath.Dir(report.output))
+			require.NoError(t, err)
+			assert.Len(t, files, 1, "a temporary file was left next to the output file: %v", files)
+			require.NoError(t, runner.Close())
+		})
+	}
+
+	// e.g. /dev/stdout or the process substitution of some shells
+	t.Run("not_a_regular_file", func(t *testing.T) {
+		fifo := newFIFO(t)
+		read := make(chan string, 1)
+		go func() {
+			content, err := os.ReadFile(fifo)
+			if err != nil {
+				content = []byte(err.Error())
+			}
+			read <- string(content)
+		}()
+
+		runner, expected := newOutputRunner(t, &Options{Output: fifo}, []string{"127.0.0.1"})
+		startEnumeration(t, context.Background(), runner).wait(t)
+
+		select {
+		case content := <-read:
+			assert.ElementsMatch(t, expected, strings.Fields(content))
+		case <-time.After(5 * time.Second):
+			assert.Fail(t, "nothing was written to the named pipe")
+		}
+		info, err := os.Lstat(fifo)
+		require.NoError(t, err)
+		assert.NotZero(t, info.Mode()&os.ModeNamedPipe, "the named pipe was replaced by a file")
+		require.NoError(t, runner.Close())
+	})
+}
+
 // TestRunEnumerationCancelHostDiscoveryShowResultOnExit checks that the hosts found
-// by an interrupted host discovery, which has no ports, are reported on exit.
+// by an interrupted host discovery, which has no ports, are reported on exit in any
+// of the formats, both on the console and in the output file.
 func TestRunEnumerationCancelHostDiscoveryShowResultOnExit(t *testing.T) {
-	_, portList := newConnCounter(t, 3) // it's disabled with less ports
-	options := &Options{
-		Host:              []string{"127.0.0.1"},
-		Ports:             portList,
-		ScanType:          SynScan,
-		OnlyHostDiscovery: true,
-		WarmUpTime:        2,
-		Rate:              1,
-		Retries:           1,
-		Timeout:           2 * time.Second,
-		Silent:            true,
-		OnReceive:         func(*result.HostResult) {},
+	hosts := []string{"127.0.0.1", "127.0.0.2"}
+
+	tests := []struct {
+		name      string
+		json, csv bool
+		// parse returns the hosts found, given what was reported
+		parse func(t *testing.T, reported string) []string
+	}{
+		{
+			name: "text",
+			parse: func(_ *testing.T, reported string) []string {
+				return strings.Fields(reported)
+			},
+		},
+		{
+			name: "json",
+			json: true,
+			parse: func(t *testing.T, reported string) (found []string) {
+				for _, line := range strings.Split(strings.TrimSpace(reported), "\n") {
+					var record struct {
+						IP string `json:"ip"`
+					}
+					if assert.NoError(t, json.Unmarshal([]byte(line), &record), "invalid line: %q", line) {
+						found = append(found, record.IP)
+					}
+				}
+				return found
+			},
+		},
+		{
+			name: "csv",
+			csv:  true,
+			parse: func(t *testing.T, reported string) (found []string) {
+				reader := csv.NewReader(strings.NewReader(reported))
+				reader.FieldsPerRecord = -1 // the header doesn't include all of the fields
+				records, err := reader.ReadAll()
+				if !assert.NoError(t, err) || !assert.NotEmpty(t, records, "there is no header") {
+					return nil
+				}
+
+				column := slices.Index(records[0], "ip")
+				if !assert.GreaterOrEqual(t, column, 0, "not a header: %v", records[0]) {
+					return nil
+				}
+				for _, record := range records[1:] {
+					if assert.Greater(t, len(record), column, "missing ip: %v", record) {
+						found = append(found, record[column])
+					}
+				}
+				return found
+			},
+		},
 	}
-	if !options.shouldDiscoverHosts() || !options.shouldUseRawPackets() {
-		t.Skip("requires the privileges to send raw packets")
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, portList := newConnCounter(t, 3) // it's disabled with less ports
+			options := &Options{
+				Host:              []string{"127.0.0.1"},
+				Ports:             portList,
+				ScanType:          SynScan,
+				OnlyHostDiscovery: true,
+				WarmUpTime:        2,
+				Rate:              1,
+				Retries:           1,
+				Timeout:           2 * time.Second,
+				Silent:            true,
+				JSON:              tt.json,
+				CSV:               tt.csv,
+				OnReceive:         func(*result.HostResult) {},
+			}
+			if !options.shouldDiscoverHosts() || !options.shouldUseRawPackets() {
+				t.Skip("requires the privileges to send raw packets")
+			}
+			report := trackReport(t, options)
+
+			runner, err := NewRunner(options)
+			require.NoError(t, err)
+			for _, host := range hosts {
+				runner.scanner.HostDiscoveryResults.AddIp(host)
+			}
+
+			enumeration := startEnumeration(t, context.Background(), runner)
+			time.Sleep(100 * time.Millisecond) // the warm up takes 2s
+			returnedAfter := enumeration.cancelAndWait(t)
+			assert.Less(t, returnedAfter, 1500*time.Millisecond, "the scan did not stop promptly")
+			report.assertNothing(t)
+
+			console := recordConsole(t)
+			showResultsOnExit(t, runner)
+
+			assert.EqualValues(t, len(hosts), report.results.Load(), "OnResult must be called once for each host")
+			assert.ElementsMatch(t, hosts, tt.parse(t, console.results()), "the console must show each host found once")
+			output, err := os.ReadFile(report.output)
+			if assert.NoError(t, err, "the output file must be written") {
+				assert.ElementsMatch(t, hosts, tt.parse(t, string(output)), "the output file must contain each host found once")
+			}
+			require.NoError(t, runner.Close())
+		})
 	}
-	report := trackReport(t, options)
+}
 
-	runner, err := NewRunner(options)
-	require.NoError(t, err)
-	runner.scanner.HostDiscoveryResults.AddIp("127.0.0.1")
+// TestRunEnumerationCancelNmapServiceInfoDoesNotLockResults checks that the results
+// are neither left locked, nor iterated in background, once the ones of nmap, which
+// are about a single port at a time, are integrated.
+func TestRunEnumerationCancelNmapServiceInfoDoesNotLockResults(t *testing.T) {
+	const (
+		hosts = 10
+		calls = 50
+	)
+	// not private, their mac address would be looked up otherwise
+	hostIP := func(i int) string { return fmt.Sprintf("198.51.100.%d", i%hosts) }
 
-	enumeration := startEnumeration(t, context.Background(), runner)
-	time.Sleep(100 * time.Millisecond) // the warm up takes 2s
-	returnedAfter := enumeration.cancelAndWait(t)
-	assert.Less(t, returnedAfter, 1500*time.Millisecond, "the scan did not stop promptly")
-	report.assertNothing(t)
-
-	showResultsOnExit(t, runner)
-
-	assert.EqualValues(t, 1, report.results.Load(), "OnResult must be called once for each host")
-	output, err := os.ReadFile(report.output)
-	if assert.NoError(t, err, "the output file must be written") {
-		assert.Contains(t, string(output), "127.0.0.1", "the output file must contain the hosts found")
+	runner := newTargetsRunner(t, false, "80")
+	for i := 0; i < hosts; i++ {
+		runner.scanner.ScanResults.AddPort(hostIP(i), &port.Port{Port: 80, Protocol: protocol.TCP})
 	}
-	require.NoError(t, runner.Close())
+
+	before := runtime.NumGoroutine()
+	select {
+	case <-async(func() error {
+		for i := 0; i < calls; i++ {
+			runner.updatePortWithServiceInfo(hostIP(i), &port.Port{
+				Port:     80,
+				Protocol: protocol.TCP,
+				Service:  &port.Service{Name: "http"},
+			})
+		}
+		runner.scanner.ScanResults.AddPort(hostIP(0), &port.Port{Port: 443, Protocol: protocol.TCP})
+		return nil
+	}):
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "deadlock: the results are still locked")
+	}
+
+	// some slack for the goroutines of the runtime and of the dependencies
+	assert.Eventually(t, func() bool { return runtime.NumGoroutine() < before+calls/2 },
+		5*time.Second, 10*time.Millisecond, "the iterations are left running in background")
+	for hostResult := range runner.scanner.ScanResults.GetIPsPorts() {
+		for _, p := range hostResult.Ports {
+			if p.Port == 80 && assert.NotNil(t, p.Service, "%s was not updated", hostResult.IP) {
+				assert.Equal(t, "http", p.Service.Name)
+			}
+		}
+	}
 }
 
 // newVerificationRunner returns a runner which already found all the given ports
@@ -2349,6 +2693,17 @@ func newInputPipe(t *testing.T, runner *Runner, timeout time.Duration) (reader, 
 	return reader, writer
 }
 
+// newOversizedHostsFile returns a file with the given targets followed by a line which
+// is too long to be processed.
+func newOversizedHostsFile(t *testing.T, targets ...string) string {
+	t.Helper()
+
+	lines := append(targets, strings.Repeat("a", bufio.MaxScanTokenSize+4*1024))
+	path := filepath.Join(t.TempDir(), "hosts.txt")
+	require.NoError(t, os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600))
+	return path
+}
+
 // TestStreamCancelLoadErrorReturnedWithoutTruncatingOutput checks that targets that
 // can't be loaded in background are not mistaken for a scan without results, which
 // would replace the output of the previous one.
@@ -2360,6 +2715,14 @@ func TestStreamCancelLoadErrorReturnedWithoutTruncatingOutput(t *testing.T) {
 		setup func(t *testing.T, runner *Runner)
 		want  error // any if nil
 	}{
+		{
+			// it's loaded, but it can't be processed
+			name: "oversized line",
+			setup: func(t *testing.T, runner *Runner) {
+				runner.options.HostsFile = newOversizedHostsFile(t)
+			},
+			want: bufio.ErrTooLong,
+		},
 		{
 			name: "missing hosts file",
 			setup: func(t *testing.T, runner *Runner) {
@@ -2436,6 +2799,87 @@ func TestStreamCancelLoadErrorReturnedWithoutTruncatingOutput(t *testing.T) {
 	}
 }
 
+// TestStreamCancelOversizedLineErrorReturned checks that the targets following a line
+// that can't be processed are not silently ignored, no matter the scan mode.
+func TestStreamCancelOversizedLineErrorReturned(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			tmpDir := isolateTempDir(t)
+			runner := newTargetsRunner(t, stream, "80")
+			runner.options.Host = nil
+			if stream {
+				// nobody is receiving the targets
+				runner.options.HostsFile = newOversizedHostsFile(t)
+			} else {
+				runner.options.HostsFile = newOversizedHostsFile(t, "127.0.0.1")
+			}
+
+			select {
+			case err := <-async(runner.Load):
+				assert.ErrorIs(t, err, bufio.ErrTooLong)
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "the targets were not loaded within 5s")
+			}
+			assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was left behind")
+			if stream {
+				requireStreamClosed(t, runner)
+			}
+		})
+	}
+}
+
+// TestStreamCancelCleanupTargetsFileWhileLoading checks that the temporary file can be
+// removed while the targets are still being loaded: it's the only chance to do so if
+// they don't stop in time after a signal.
+func TestStreamCancelCleanupTargetsFileWhileLoading(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires to be able to remove files that are open")
+	}
+
+	tmpDir := isolateTempDir(t)
+	runner := newTargetsRunner(t, true, "80")
+	runner.options.Host = []string{"127.0.0.1", "127.0.0.2"}
+	// checked at runtime for the other tests to not depend on it
+	cleaner, ok := any(runner).(interface{ CleanupTargetsFile() error })
+	require.True(t, ok, "CleanupTargetsFile is not implemented")
+	require.NoError(t, cleaner.CleanupTargetsFile(), "there is nothing to remove yet")
+
+	receiveTarget := func() {
+		t.Helper()
+
+		select {
+		case target, ok := <-runner.streamChannel:
+			require.True(t, ok, "the stream was closed too early")
+			require.NotEmpty(t, target.Cidr)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "the target was not sent")
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	loaded := async(func() error { return runner.loadContext(ctx) })
+	// the file is being read, and it will be until somebody receives the other target
+	receiveTarget()
+	require.Len(t, targetsFiles(t, tmpDir), 1)
+
+	select {
+	case err := <-async(cleaner.CleanupTargetsFile):
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "blocked until the targets are loaded")
+	}
+	assert.Empty(t, targetsFiles(t, tmpDir), "the temporary file was not removed")
+
+	receiveTarget()
+	select {
+	case err := <-loaded:
+		assert.NoError(t, err, "the targets left must not be affected")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the targets were not loaded within 5s")
+	}
+	require.NoError(t, cleaner.CleanupTargetsFile(), "it was already removed")
+}
+
 // TestStreamCancelLoadRetryNoPanic checks that the targets can be loaded again after
 // a failure, which already closed the stream, without crashing the process.
 func TestStreamCancelLoadRetryNoPanic(t *testing.T) {
@@ -2496,58 +2940,121 @@ func TestStreamCancelLoadRetryNoPanic(t *testing.T) {
 func newHostsFIFO(t *testing.T, runner *Runner) string {
 	t.Helper()
 
-	if runtime.GOOS == "windows" {
-		t.Skip("requires named pipes to be files")
+	runner.options.HostsFile = newFIFO(t)
+	return runner.options.HostsFile
+}
+
+// assertNoFIFOReader checks that nobody is reading, or waiting to read, a named pipe
+func assertNoFIFOReader(t *testing.T, fifo string) {
+	t.Helper()
+
+	require.NoError(t, os.Chmod(fifo, 0o600))
+	// a writer can only be opened without blocking if there is a reader
+	writer, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0)
+	if err == nil {
+		_ = writer.Close()
+	}
+	assert.ErrorIs(t, err, syscall.ENXIO, "the named pipe is still being opened for reading")
+}
+
+// startLoading loads the targets, which must block, until the returned function is
+// called: it returns how long the call took to give up.
+func startLoading(t *testing.T, runner *Runner) (cancelAndWait func() time.Duration) {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := async(func() error { return runner.loadContext(ctx) })
+
+	select {
+	case err := <-done:
+		require.FailNowf(t, "not blocked", "returned %v without any input", err)
+	case <-time.After(50 * time.Millisecond):
 	}
 
-	// syscall.Mkfifo is not defined on windows, where this file is compiled too
-	fifo := filepath.Join(t.TempDir(), "hosts.fifo")
-	output, err := exec.Command("mkfifo", fifo).CombinedOutput()
-	require.NoError(t, err, "%s", output)
+	return func() time.Duration {
+		t.Helper()
 
-	runner.options.HostsFile = fifo
-	return fifo
+		cancelledAt := time.Now()
+		cancel()
+		requireCancelled(t, done)
+		return time.Since(cancelledAt)
+	}
+}
+
+const (
+	// stdinHelperEnv is set to 1 to run TestStreamCancelInheritedBlockingStdinHelper
+	stdinHelperEnv = "NAABU_TEST_STDIN_HELPER"
+	// stdinHelperData is what the helper expects to read after a cancellation
+	stdinHelperData = "after-cancel-inherited\n"
+
+	// lines written by the helper to its standard output
+	stdinHelperCancelled = "helper: cancelled"
+	stdinHelperEcho      = "helper: read "
+	stdinHelperTimedOut  = "helper: timed out"
+)
+
+// TestStreamCancelInheritedBlockingStdinHelper is not a test on its own, but the process
+// executed by inherited_blocking_stdin_cancel_no_stolen_bytes: only the standard input
+// inherited from another process is in blocking mode, thus it doesn't support deadlines.
+func TestStreamCancelInheritedBlockingStdinHelper(t *testing.T) {
+	if os.Getenv(stdinHelperEnv) != "1" {
+		t.Skip("executed by inherited_blocking_stdin_cancel_no_stolen_bytes")
+	}
+	require.ErrorIs(t, os.Stdin.SetReadDeadline(time.Time{}), os.ErrNoDeadline,
+		"the standard input is not in blocking mode")
+
+	tmpDir := isolateTempDir(t)
+	runner := newTargetsRunner(t, false, "80")
+	runner.options.Host = nil
+	runner.options.Stdin = true
+
+	assert.Less(t, startLoading(t, runner)(), time.Second, "it did not give up promptly")
+	assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was left behind")
+	fmt.Println(stdinHelperCancelled)
+
+	// exactly what is expected, to not read what follows
+	got := make([]byte, len(stdinHelperData))
+	select {
+	case err := <-async(func() error {
+		_, err := io.ReadFull(os.Stdin, got)
+		return err
+	}):
+		require.NoError(t, err, "part of the data was read after the cancellation")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the data was read after the cancellation")
+	}
+	fmt.Printf("%s%q\n", stdinHelperEcho, got)
+
+	// the other ways in which it can stop must keep working
+	runner.options.InputReadTimeout = 100 * time.Millisecond
+	select {
+	case err := <-async(runner.Load):
+		require.ErrorIs(t, err, readerutil.ErrTimeout)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the timeout was ignored")
+	}
+	fmt.Println(stdinHelperTimedOut)
+
+	runner.options.InputReadTimeout = 0
+	select {
+	case err := <-async(runner.Load):
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the end of the input was ignored")
+	}
+	assert.True(t, runner.scanner.IPRanger.Contains("127.0.0.1"), "the target was not added")
+	assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was left behind")
 }
 
 // TestStreamCancelBlockingInputNoTempFileOrStolenBytes checks that waiting for the
 // targets can be interrupted without leaving anything behind: neither files nor
 // goroutines that keep reading data meant for somebody else.
 func TestStreamCancelBlockingInputNoTempFileOrStolenBytes(t *testing.T) {
-	// startLoading loads the targets, which must block, until the returned function
-	// is called: it returns how long the call took to give up.
-	startLoading := func(t *testing.T, runner *Runner) (cancelAndWait func() time.Duration) {
-		t.Helper()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
-		done := async(func() error { return runner.loadContext(ctx) })
-
-		select {
-		case err := <-done:
-			require.FailNowf(t, "not blocked", "returned %v without any input", err)
-		case <-time.After(50 * time.Millisecond):
-		}
-
-		return func() time.Duration {
-			t.Helper()
-
-			cancelledAt := time.Now()
-			cancel()
-			requireCancelled(t, done)
-			return time.Since(cancelledAt)
-		}
-	}
-
 	t.Run("fifo_open_cancel", func(t *testing.T) {
 		tmpDir := isolateTempDir(t)
 		runner := newTargetsRunner(t, false, "80")
 		fifo := newHostsFIFO(t, runner)
-		t.Cleanup(func() {
-			// release it, if it's still waiting for a writer despite the cancellation
-			if f, err := os.OpenFile(fifo, os.O_RDWR, 0); err == nil {
-				_ = f.Close()
-			}
-		})
 
 		cancelAndWait := startLoading(t, runner)
 		assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was created before opening the input")
@@ -2556,14 +3063,100 @@ func TestStreamCancelBlockingInputNoTempFileOrStolenBytes(t *testing.T) {
 		assert.Empty(t, runner.targetsFile)
 		assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was left behind")
 
-		// A writer can only be opened without blocking if there is a reader. It would
-		// be one that was abandoned: it would take the data of the next writer.
+		// a reader that was abandoned would take the data of the next writer
 		time.Sleep(100 * time.Millisecond)
-		writer, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0)
-		if err == nil {
-			_ = writer.Close()
+		assertNoFIFOReader(t, fifo)
+	})
+
+	// Giving up must only affect the caller: acting as a writer, in order to unblock
+	// it, is noticed by all the readers and requires more permissions than reading.
+	t.Run("fifo_readonly_cancel_and_other_reader", func(t *testing.T) {
+		const data = "after-cancel\n"
+
+		// startReader reads a line in background, which blocks until there is a writer
+		startReader := func(fifo string) <-chan string {
+			lines := make(chan string, 1)
+			go func() {
+				file, err := os.Open(fifo)
+				if err != nil {
+					lines <- err.Error()
+					return
+				}
+				defer func() { _ = file.Close() }()
+
+				line, err := bufio.NewReader(file).ReadString('\n')
+				if err != nil {
+					line = fmt.Sprintf("%q and then %v", line, err)
+				}
+				lines <- line
+			}()
+			return lines
 		}
-		assert.ErrorIs(t, err, syscall.ENXIO, "the named pipe is still being opened for reading")
+		// assertStillReading checks that a reader only gets the data of an actual writer
+		assertStillReading := func(t *testing.T, fifo string, lines <-chan string) {
+			t.Helper()
+
+			select {
+			case line := <-lines:
+				assert.Failf(t, "another reader was woken up", "it got %s without any writer", line)
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+
+			require.NoError(t, os.Chmod(fifo, 0o600))
+			written := async(func() error { return os.WriteFile(fifo, []byte(data), 0) })
+			select {
+			case line := <-lines:
+				assert.Equal(t, data, line, "part of the data was read by somebody else")
+				assert.NoError(t, <-written)
+			case <-time.After(5 * time.Second):
+				assert.Fail(t, "the data was read by somebody else")
+			}
+		}
+
+		// only root is allowed to write to it
+		t.Run("read_only", func(t *testing.T) {
+			tmpDir := isolateTempDir(t)
+			runner := newTargetsRunner(t, false, "80")
+			fifo := newHostsFIFO(t, runner)
+			require.NoError(t, os.Chmod(fifo, 0o444))
+
+			assert.Less(t, startLoading(t, runner)(), time.Second, "it did not give up promptly")
+			assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was left behind")
+			assertNoFIFOReader(t, fifo)
+		})
+
+		t.Run("other_reader", func(t *testing.T) {
+			tmpDir := isolateTempDir(t)
+			runner := newTargetsRunner(t, false, "80")
+			fifo := newHostsFIFO(t, runner)
+			require.NoError(t, os.Chmod(fifo, 0o444))
+
+			lines := startReader(fifo)
+			assert.Less(t, startLoading(t, runner)(), time.Second, "it did not give up promptly")
+			assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was left behind")
+			assertStillReading(t, fifo, lines)
+		})
+
+		// the path refers to another named pipe by the time it's cancelled
+		t.Run("swapped_path", func(t *testing.T) {
+			tmpDir := isolateTempDir(t)
+			runner := newTargetsRunner(t, false, "80")
+			path := newHostsFIFO(t, runner)
+			other := newFIFO(t)
+
+			lines := startReader(other)
+			cancelAndWait := startLoading(t, runner)
+			moved := path + ".moved"
+			require.NoError(t, os.Rename(path, moved))
+			releaseFIFO(t, moved)
+			require.NoError(t, os.Symlink(other, path))
+
+			assert.Less(t, cancelAndWait(), time.Second, "it did not give up promptly")
+			assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was left behind")
+			assertNoFIFOReader(t, moved)
+			assertStillReading(t, other, lines)
+		})
 	})
 
 	// the way process substitution works in some shells
@@ -2586,7 +3179,7 @@ func TestStreamCancelBlockingInputNoTempFileOrStolenBytes(t *testing.T) {
 			}
 		}
 		assert.True(t, runner.scanner.IPRanger.Contains("127.0.0.1"), "the target was not added")
-		assert.Len(t, targetsFiles(t, tmpDir), 1)
+		assert.Empty(t, targetsFiles(t, tmpDir), "the temporary file is not needed anymore")
 	})
 
 	t.Run("stdin_pipe_cancel_does_not_steal_subsequent_bytes", func(t *testing.T) {
@@ -2637,5 +3230,50 @@ func TestStreamCancelBlockingInputNoTempFileOrStolenBytes(t *testing.T) {
 		assert.Less(t, elapsed, 2*time.Second, "it did not give up promptly")
 		assert.Empty(t, runner.targetsFile)
 		assert.Empty(t, targetsFiles(t, tmpDir), "a temporary file was left behind")
+	})
+
+	// Unlike the pipes created by the tests, the one inherited as standard input is in
+	// blocking mode: it takes another process to have one.
+	t.Run("inherited_blocking_stdin_cancel_no_stolen_bytes", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("requires to be able to wait for the data of an anonymous pipe")
+		}
+
+		reader, writer, err := os.Pipe()
+		require.NoError(t, err)
+		defer func() {
+			_ = reader.Close()
+			_ = writer.Close()
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		var stderr strings.Builder
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStreamCancelInheritedBlockingStdinHelper$")
+		cmd.Env = append(os.Environ(), stdinHelperEnv+"=1")
+		cmd.Stdin = reader
+		cmd.Stderr = &stderr
+		stdout, err := cmd.StdoutPipe()
+		require.NoError(t, err)
+		require.NoError(t, cmd.Start())
+
+		// each step of the helper depends on what was, or wasn't, written before it
+		var lines []string
+		for scanner := bufio.NewScanner(stdout); scanner.Scan(); {
+			lines = append(lines, scanner.Text())
+			switch scanner.Text() {
+			case stdinHelperCancelled:
+				_, err := writer.WriteString(stdinHelperData)
+				assert.NoError(t, err)
+			case stdinHelperTimedOut:
+				_, err := writer.WriteString("127.0.0.1\n")
+				assert.NoError(t, err)
+				assert.NoError(t, writer.Close())
+			}
+		}
+
+		require.NoError(t, cmd.Wait(), "the helper failed:\n%s\n%s", strings.Join(lines, "\n"), &stderr)
+		assert.Contains(t, lines, fmt.Sprintf("%s%q", stdinHelperEcho, stdinHelperData),
+			"the data written after the cancellation was not read")
 	})
 }

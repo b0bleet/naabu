@@ -37,7 +37,6 @@ import (
 	"github.com/projectdiscovery/networkpolicy"
 	"github.com/projectdiscovery/retryablehttp-go"
 	"github.com/projectdiscovery/uncover/sources/agent/shodanidb"
-	fileutil "github.com/projectdiscovery/utils/file"
 	iputil "github.com/projectdiscovery/utils/ip"
 	sliceutil "github.com/projectdiscovery/utils/slice"
 	"github.com/remeh/sizedwaitgroup"
@@ -47,6 +46,7 @@ import (
 // client used to orchestrate the whole process.
 type Runner struct {
 	options       *Options
+	targetsFileMu sync.Mutex // guards targetsFile
 	targetsFile   string
 	scanner       *scan.Scanner
 	limiter       rateLimiter
@@ -885,11 +885,18 @@ func (r *Runner) ShowScanResultOnExit() {
 	}
 
 	if r.options.Verify && !r.verificationComplete.Load() {
-		gologger.Warning().Msgf("The ports found are not shown: their verification did not complete\n")
+		// warnings are not shown by default
+		gologger.Info().Msgf("The ports found are not shown: their verification did not complete\n")
 		return
 	}
 
 	r.reportOutputOnce(r.scanner.ScanResults)
+}
+
+// ResultsReported returns whether the results of the last enumeration were, or are
+// being, reported: either by the enumeration itself or by ShowScanResultOnExit.
+func (r *Runner) ResultsReported() bool {
+	return r.outputReported.Load()
 }
 
 // reportOutputOnce reports the results of the current enumeration, unless it was
@@ -902,7 +909,7 @@ func (r *Runner) reportOutputOnce(results *result.Result) {
 
 // Close runner instance
 func (r *Runner) Close() error {
-	if err := os.RemoveAll(r.targetsFile); err != nil {
+	if err := r.CleanupTargetsFile(); err != nil {
 		return err
 	}
 	if err := r.scanner.IPRanger.Hosts.Close(); err != nil {
@@ -1241,7 +1248,7 @@ func (r *Runner) SetInterface(interfaceName string) error {
 
 func (r *Runner) handleOutput(scanResults *result.Result) {
 	var (
-		file   *os.File
+		file   *outputFile // nil if there is no output file
 		err    error
 		output string
 	)
@@ -1259,24 +1266,18 @@ func (r *Runner) handleOutput(scanResults *result.Result) {
 
 		// create path if not existing
 		outputFolder := filepath.Dir(output)
-		if fileutil.FolderExists(outputFolder) {
-			mkdirErr := os.MkdirAll(outputFolder, 0700)
-			if mkdirErr != nil {
-				gologger.Error().Msgf("Could not create output folder %s: %s\n", outputFolder, mkdirErr)
-				return
-			}
+		if mkdirErr := os.MkdirAll(outputFolder, 0700); mkdirErr != nil {
+			gologger.Error().Msgf("Could not create output folder %s: %s\n", outputFolder, mkdirErr)
+			return
 		}
 
-		file, err = os.Create(output)
+		file, err = createOutputFile(output)
 		if err != nil {
 			gologger.Error().Msgf("Could not create file %s: %s\n", output, err)
 			return
 		}
-		defer func() {
-			if err := file.Close(); err != nil {
-				gologger.Error().Msgf("Could not close file %s: %s\n", output, err)
-			}
-		}()
+		// only has effect if it's not committed, e.g. because OnResult panicked
+		defer file.discard()
 	}
 	csvFileHeaderEnabled := true
 
@@ -1405,57 +1406,59 @@ func (r *Runner) handleOutput(scanResults *result.Result) {
 				continue
 			}
 
-			buffer := bytes.Buffer{}
-			writer := csv.NewWriter(&buffer)
 			for _, host := range dt {
-				buffer.Reset()
 				if host == "ip" {
 					host = hostIP
 				}
 				isCDNIP, cdnName, _ := r.scanner.CdnCheck(hostIP)
 				gologger.Info().Msgf("Found alive host %s (%s)\n", host, hostIP)
-				// console output
+
 				var macAddress string
 				if parsedIP := net.ParseIP(hostIP); parsedIP != nil && parsedIP.IsPrivate() {
 					if mac, err := result.GetMacAddress(hostIP); err == nil {
 						macAddress = mac
 					}
 				}
-				if r.options.JSON || r.options.CSV {
-					data := &Result{IP: hostIP, TimeStamp: time.Now().UTC(), MacAddress: macAddress}
-					if r.options.OutputCDN {
-						data.IsCDNIP = isCDNIP
-						data.CDNName = cdnName
-					}
-					if host != hostIP {
-						data.Host = host
-					}
+				data := &Result{IP: hostIP, TimeStamp: time.Now().UTC(), MacAddress: macAddress}
+				if r.options.OutputCDN {
+					data.IsCDNIP = isCDNIP
+					data.CDNName = cdnName
 				}
-				if r.options.JSON {
-					gologger.Silent().Msgf("%s", buffer.String())
-				} else if r.options.CSV {
-					writer.Flush()
-					gologger.Silent().Msgf("%s", buffer.String())
-				} else {
-					if r.options.OutputCDN && isCDNIP {
-						gologger.Silent().Msgf("%s [%s]\n", host, cdnName)
-					} else {
-						gologger.Silent().Msgf("%s\n", host)
+				if host != hostIP {
+					data.Host = host
+				}
+
+				// the functions used for the ports don't write anything without them
+				buffer := bytes.Buffer{}
+				switch {
+				case r.options.JSON:
+					b, err := data.JSON(r.options.ExcludeOutputFields)
+					if err != nil {
+						gologger.Error().Msgf("Could not encode the result of %s: %s\n", host, err)
+						break
 					}
+					buffer.Write(append(b, '\n'))
+				case r.options.CSV:
+					writer := csv.NewWriter(&buffer)
+					if csvFileHeaderEnabled {
+						writeCSVHeaders(data, writer, r.options.ExcludeOutputFields)
+						csvFileHeaderEnabled = false
+					}
+					writeCSVRow(data, writer, r.options.ExcludeOutputFields)
+					writer.Flush()
+				case r.options.OutputCDN && isCDNIP && cdnName != "":
+					_, _ = fmt.Fprintf(&buffer, "%s [%s]\n", host, cdnName)
+				default:
+					_, _ = fmt.Fprintf(&buffer, "%s\n", host)
+				}
+
+				// console output
+				if buffer.Len() > 0 {
+					gologger.Silent().Msgf("%s", buffer.String())
 				}
 				// file output
 				if file != nil {
-					if r.options.JSON {
-						err = WriteJSONOutputWithMac(host, hostIP, macAddress, nil, r.options.OutputCDN, isCDNIP, cdnName, r.options.ExcludeOutputFields, file)
-					} else if r.options.CSV {
-						err = WriteCsvOutputWithMac(host, hostIP, macAddress, nil, r.options.OutputCDN, isCDNIP, cdnName, csvFileHeaderEnabled, r.options.ExcludeOutputFields, file)
-					} else if r.options.OutputCDN && isCDNIP && cdnName != "" {
-						// WriteHostOutput only writes hosts along with their ports
-						_, err = fmt.Fprintf(file, "%s [%s]\n", host, cdnName)
-					} else {
-						_, err = fmt.Fprintf(file, "%s\n", host)
-					}
-					if err != nil {
+					if _, err := file.Write(buffer.Bytes()); err != nil {
 						gologger.Error().Msgf("Could not write results to file %s for %s: %s\n", output, host, err)
 					}
 				}
@@ -1464,7 +1467,12 @@ func (r *Runner) handleOutput(scanResults *result.Result) {
 					r.options.OnResult(&result.HostResult{Host: host, IP: hostIP})
 				}
 			}
-			csvFileHeaderEnabled = false
+		}
+	}
+
+	if file != nil {
+		if err := file.commit(); err != nil {
+			gologger.Error().Msgf("Could not write file %s: %s\n", output, err)
 		}
 	}
 }

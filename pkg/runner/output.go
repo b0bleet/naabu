@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -19,6 +21,9 @@ import (
 	"github.com/projectdiscovery/naabu/v2/pkg/protocol"
 	"github.com/projectdiscovery/utils/structs"
 )
+
+// outputTempPattern is the name of the temporary files with the results
+const outputTempPattern = ".naabu-output-*"
 
 // Result contains the result for a host
 type Result struct {
@@ -298,4 +303,111 @@ func writeCSVRow(data *Result, writer *csv.Writer, excludedFields []string) {
 		errMsg := errors.Wrap(err, "Could not write row")
 		gologger.Error().Msg(errMsg.Error())
 	}
+}
+
+// outputFile is the file with the results. Unless it's something else than a regular
+// file, such as a named pipe, nobody notices any change to it until it's committed: the
+// process might be forced to exit while the results are still being reported.
+type outputFile struct {
+	path     string
+	file     *os.File
+	tmpPath  string // the file actually written, empty if it's path
+	writeErr error  // the first one
+	closed   bool
+}
+
+// createOutputFile creates the file with the results, or replaces the existing one
+func createOutputFile(path string) (*outputFile, error) {
+	info, err := os.Lstat(path)
+	exists := err == nil
+	if (!exists && !errors.Is(err, os.ErrNotExist)) || (exists && !info.Mode().IsRegular()) {
+		// replacing it would break links, devices and named pipes
+		file, err := os.Create(path)
+		if err != nil {
+			return nil, err
+		}
+		return &outputFile{path: path, file: file}, nil
+	}
+
+	file, err := os.CreateTemp(filepath.Dir(path), outputTempPattern)
+	if err != nil && exists {
+		// the folder might not be writable even though the file is, see commit
+		file, err = os.CreateTemp("", outputTempPattern)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		_ = file.Chmod(info.Mode().Perm())
+	}
+	return &outputFile{path: path, file: file, tmpPath: file.Name()}, nil
+}
+
+// Write implements io.Writer
+func (o *outputFile) Write(p []byte) (int, error) {
+	n, err := o.file.Write(p)
+	if err != nil && o.writeErr == nil {
+		o.writeErr = err
+	}
+	return n, err
+}
+
+// commit makes the results available. If they are not complete, as it wasn't possible
+// to write some of them, the existing file is left untouched.
+func (o *outputFile) commit() error {
+	defer o.discard()
+
+	o.closed = true
+	if err := o.file.Close(); err != nil {
+		return err
+	}
+	if o.tmpPath == "" {
+		return nil // write errors were already reported
+	}
+	if o.writeErr != nil {
+		return fmt.Errorf("incomplete results: %w", o.writeErr)
+	}
+
+	renameErr := os.Rename(o.tmpPath, o.path)
+	if renameErr == nil {
+		o.tmpPath = ""
+		return nil
+	}
+	// Some files can only be overwritten, e.g. the ones mounted in a container. There is
+	// nothing left to wait for, it's not going to be interrupted by a slow OnResult.
+	if err := overwriteFile(o.path, o.tmpPath); err != nil {
+		return errors.Wrap(renameErr, err.Error())
+	}
+	return nil
+}
+
+// discard removes what was written, unless it was committed
+func (o *outputFile) discard() {
+	if !o.closed {
+		o.closed = true
+		_ = o.file.Close()
+	}
+	if o.tmpPath != "" {
+		_ = os.Remove(o.tmpPath)
+		o.tmpPath = ""
+	}
+}
+
+// overwriteFile replaces the content of an existing file with the one of another
+func overwriteFile(dstPath, srcPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+
+	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	return dst.Close()
 }

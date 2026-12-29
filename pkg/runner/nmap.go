@@ -248,17 +248,19 @@ func (r *Runner) integrateNmapResults(nmapResult *nmap.Run) {
 func (r *Runner) updatePortWithServiceInfo(ip string, enhancedPort *port.Port) {
 	// Check if the port already exists in scan results
 	if r.scanner.ScanResults.IPHasPort(ip, enhancedPort) {
-		// Get all ports for this IP and update the matching one
+		// Get all ports for this IP and update the matching one. All the hosts are
+		// received, the iteration would go on in background otherwise.
 		for hostResult := range r.scanner.ScanResults.GetIPsPorts() {
-			if hostResult.IP == ip {
-				for _, existingPort := range hostResult.Ports {
-					if existingPort.Port == enhancedPort.Port && existingPort.Protocol == enhancedPort.Protocol {
-						// Update the existing port with service information
-						if enhancedPort.Service != nil {
-							existingPort.Service = enhancedPort.Service
-						}
-						return
+			if hostResult.IP != ip {
+				continue
+			}
+			for _, existingPort := range hostResult.Ports {
+				if existingPort.Port == enhancedPort.Port && existingPort.Protocol == enhancedPort.Protocol {
+					// Update the existing port with service information
+					if enhancedPort.Service != nil {
+						existingPort.Service = enhancedPort.Service
 					}
+					break
 				}
 			}
 		}
