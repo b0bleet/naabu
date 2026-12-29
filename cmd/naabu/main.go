@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/logrusorgru/aurora"
 	_ "github.com/projectdiscovery/fdmax/autofdmax"
@@ -17,6 +18,9 @@ import (
 	"github.com/projectdiscovery/naabu/v2/pkg/runner"
 	pdcpauth "github.com/projectdiscovery/utils/auth/pdcp"
 )
+
+// shutdownWaitTimeout is how long an interrupted enumeration is given to stop
+const shutdownWaitTimeout = 5 * time.Second
 
 func main() {
 	// Parse the command line flags and read config files
@@ -85,17 +89,14 @@ func main() {
 
 	// Setup context with cancelation
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	// Setup signal handling
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		sig := <-c
-		gologger.Info().Msgf("Received signal: %s, exiting gracefully...\n", sig)
+	defer signal.Stop(c)
 
-		// Cancel context to stop ongoing tasks
-		cancel()
-
+	onInterrupt := func() {
 		// Try to save resume config if needed
 		if options.ResumeCfg != nil && options.ResumeCfg.ShouldSaveResume() {
 			gologger.Info().Msgf("Creating resume file: %s\n", runner.DefaultResumeFilePath())
@@ -104,27 +105,17 @@ func main() {
 			}
 		}
 
-		// Show scan result if runner is available
-		if naabuRunner != nil {
-			naabuRunner.ShowScanResultOnExit()
+		naabuRunner.ShowScanResultOnExit()
 
-			if err := naabuRunner.Close(); err != nil {
-				gologger.Error().Msgf("Couldn't close runner: %s\n", err)
-			}
+		if err := naabuRunner.Close(); err != nil {
+			gologger.Error().Msgf("Couldn't close runner: %s\n", err)
 		}
-
-		// Final flush if gologger has a Close method (placeholder if exists)
-		// Example: gologger.Close()
-
-		os.Exit(1)
-	}()
+	}
 
 	// Start enumeration
-	err = naabuRunner.RunEnumeration(ctx)
-	if ctx.Err() != nil {
-		// Interrupted, the signal handler saves the resume progress and exits. This
-		// comes before the error, which would exit while the file is being written.
-		select {}
+	err, interrupted := runWithSignalHandler(ctx, cancel, c, shutdownWaitTimeout, naabuRunner.RunEnumeration, onInterrupt, os.Exit)
+	if interrupted {
+		return
 	}
 	if err != nil {
 		gologger.Fatal().Msgf("Could not run enumeration: %s\n", err)
@@ -139,6 +130,64 @@ func main() {
 			options.ResumeCfg.CleanupResumeConfig()
 		}
 	}()
+}
+
+// runWithSignalHandler runs the enumeration until it completes, returning its
+// error, or until a signal is received. In the latter case the enumeration is
+// cancelled and given up to timeout to stop, so that onInterrupt doesn't handle
+// the results while they are still being used, then exit is called. It only
+// returns that the enumeration was interrupted if exit does, as in the tests.
+//
+// The outcome is decided here, by a single goroutine, and ctx is only cancelled
+// after a signal was chosen: an enumeration that returns because of that can't be
+// mistaken for one that completed.
+func runWithSignalHandler(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	sigCh <-chan os.Signal,
+	timeout time.Duration,
+	run func(context.Context) error,
+	onInterrupt func(),
+	exit func(int),
+) (err error, interrupted bool) {
+	var runErr error // only read once enumDone is closed
+	enumDone := make(chan struct{})
+	go func() {
+		defer close(enumDone)
+		runErr = run(ctx)
+	}()
+
+	var sig os.Signal
+	select {
+	case <-enumDone:
+		return runErr, false
+	case sig = <-sigCh:
+	}
+
+	// select picks randomly when both are ready: if the enumeration completed, its
+	// results were already handled and the signal came too late
+	select {
+	case <-enumDone:
+		return runErr, false
+	default:
+	}
+
+	gologger.Info().Msgf("Received signal: %s, exiting gracefully...\n", sig)
+
+	// Cancel context to stop ongoing tasks
+	cancel()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-enumDone:
+	case <-timer.C:
+		gologger.Warning().Msgf("The scan did not stop within %s, exiting anyway\n", timeout)
+	}
+
+	onInterrupt()
+	exit(1)
+	return nil, true
 }
 
 // setupOptionalAssetUpload is used to setup optional asset upload

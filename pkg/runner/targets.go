@@ -2,6 +2,8 @@ package runner
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -18,34 +20,103 @@ import (
 	"github.com/remeh/sizedwaitgroup"
 )
 
+// Load merges all the target sources into a file and pre-processes them
 func (r *Runner) Load() error {
+	return r.loadContext(context.Background())
+}
+
+// loadContext is like Load, but it gives up as soon as ctx is done, returning the
+// reason. In stream mode streamChannel is always closed once it returns.
+func (r *Runner) loadContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		r.closeStream()
+		return err
+	}
+
 	r.scanner.ListenHandler.Phase.Set(scan.Init)
 
 	// merge all target sources into a file
-	targetfile, err := r.mergeToFile()
+	targetfile, err := r.mergeToFile(ctx)
 	if err != nil {
+		r.closeStream()
 		return err
 	}
 	r.targetsFile = targetfile
 
 	// pre-process all targets (resolves all non fqdn targets to ip address)
-	err = r.PreProcessTargets()
-	if err != nil {
+	if err := r.preProcessTargets(ctx); err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
 		gologger.Warning().Msgf("%s\n", err)
 	}
 
 	return nil
 }
 
-func (r *Runner) mergeToFile() (string, error) {
+// closeStream signals that there are no more targets to stream, if in stream mode
+func (r *Runner) closeStream() {
+	if r.options.Stream && r.streamChannel != nil {
+		close(r.streamChannel)
+	}
+}
+
+// contextReader is a reader whose reads can be interrupted, even while blocked
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+// Read is abandoned in background if ctx is done: the buffer must not be used
+// again after an error.
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	type readResult struct {
+		n   int
+		err error
+	}
+	done := make(chan readResult, 1)
+	go func() {
+		n, err := c.reader.Read(p)
+		done <- readResult{n: n, err: err}
+	}()
+
+	select {
+	case <-c.ctx.Done():
+		return 0, c.ctx.Err()
+	case res := <-done:
+		return res.n, res.err
+	}
+}
+
+// mergeToFile merges all the targets into a temporary file and returns its name.
+// The file doesn't exist anymore if an error is returned.
+func (r *Runner) mergeToFile(ctx context.Context) (filename string, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
 	// merge all targets in a unique file
 	tempInput, err := os.CreateTemp("", "stdin-input-*")
 	if err != nil {
 		return "", err
 	}
 	defer func() {
-		if err := tempInput.Close(); err != nil {
-			gologger.Error().Msgf("Could not close temp input: %s\n", err)
+		if closeErr := tempInput.Close(); closeErr != nil {
+			gologger.Error().Msgf("Could not close temp input: %s\n", closeErr)
+		}
+		if err == nil {
+			return
+		}
+		// the caller doesn't know about the file, nobody else would remove it
+		if removeErr := os.Remove(tempInput.Name()); removeErr != nil {
+			gologger.Error().Msgf("Could not remove temp input: %s\n", removeErr)
 		}
 	}()
 
@@ -67,7 +138,7 @@ func (r *Runner) mergeToFile() (string, error) {
 				gologger.Error().Msgf("Could not close file %s: %s\n", r.options.HostsFile, err)
 			}
 		}()
-		if _, err := io.Copy(tempInput, f); err != nil {
+		if _, err := io.Copy(tempInput, contextReader{ctx: ctx, reader: f}); err != nil {
 			return "", err
 		}
 	}
@@ -75,7 +146,7 @@ func (r *Runner) mergeToFile() (string, error) {
 	// targets from STDIN
 	if r.options.Stdin {
 		timeoutReader := readerutil.TimeoutReader{Reader: os.Stdin, Timeout: r.options.InputReadTimeout}
-		if _, err := io.Copy(tempInput, timeoutReader); err != nil {
+		if _, err := io.Copy(tempInput, contextReader{ctx: ctx, reader: timeoutReader}); err != nil {
 			return "", err
 		}
 	}
@@ -85,14 +156,31 @@ func (r *Runner) mergeToFile() (string, error) {
 		_, _ = fmt.Fprintf(tempInput, "%s\n", target)
 	}
 
-	filename := tempInput.Name()
-	return filename, nil
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	return tempInput.Name(), nil
 }
 
+// PreProcessTargets adds all the targets of the file created by Load
 func (r *Runner) PreProcessTargets() error {
-	if r.options.Stream {
-		defer close(r.streamChannel)
+	return r.preProcessTargets(context.Background())
+}
+
+// preProcessTargets is like PreProcessTargets, but it gives up as soon as ctx is
+// done, returning the reason.
+func (r *Runner) preProcessTargets(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	// none of the workers, which send on it, is running anymore upon return
+	defer r.closeStream()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	wg := sizedwaitgroup.New(r.options.Threads)
 	f, err := os.Open(r.targetsFile)
 	if err != nil {
@@ -105,20 +193,56 @@ func (r *Runner) PreProcessTargets() error {
 	}()
 	s := bufio.NewScanner(f)
 	for s.Scan() {
-		wg.Add()
+		if ctx.Err() != nil {
+			break
+		}
+		if err := wg.AddWithContext(ctx); err != nil {
+			break
+		}
 		go func(target string) {
 			defer wg.Done()
-			if err := r.AddTarget(target); err != nil {
-				gologger.Warning().Msgf("%s\n", err)
+			err := r.addTarget(ctx, target)
+			if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return
 			}
+			gologger.Warning().Msgf("%s\n", err)
 		}(s.Text())
 	}
 
 	wg.Wait()
-	return nil
+	return ctx.Err()
 }
 
+// sendStreamTarget sends a target to the scan, unless ctx is done earlier
+func (r *Runner) sendStreamTarget(ctx context.Context, target Target) error {
+	// select picks randomly when more than one case is ready
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case r.streamChannel <- target:
+		return nil
+	}
+}
+
+// AddTarget adds a target to the ones to scan, resolving it if needed
 func (r *Runner) AddTarget(target string) error {
+	return r.addTarget(context.Background(), target)
+}
+
+// addTarget is like AddTarget, but it gives up as soon as ctx is done, returning
+// the reason.
+func (r *Runner) addTarget(ctx context.Context, target string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return nil
@@ -130,8 +254,13 @@ func (r *Runner) AddTarget(target string) error {
 			return err
 		}
 		for _, cidr := range cidrs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if r.options.Stream {
-				r.streamChannel <- Target{Cidr: cidr.String()}
+				if err := r.sendStreamTarget(ctx, Target{Cidr: cidr.String()}); err != nil {
+					return err
+				}
 			} else if err := r.scanner.IPRanger.AddHostWithMetadata(cidr.String(), "cidr"); err != nil { // Add cidr directly to ranger, as single ips would allocate more resources later
 				gologger.Warning().Msgf("%s\n", err)
 			}
@@ -140,7 +269,9 @@ func (r *Runner) AddTarget(target string) error {
 	}
 	if iputil.IsCIDR(target) {
 		if r.options.Stream {
-			r.streamChannel <- Target{Cidr: target}
+			if err := r.sendStreamTarget(ctx, Target{Cidr: target}); err != nil {
+				return err
+			}
 		} else if err := r.scanner.IPRanger.AddHostWithMetadata(target, "cidr"); err != nil { // Add cidr directly to ranger, as single ips would allocate more resources later
 			gologger.Warning().Msgf("%s\n", err)
 		}
@@ -153,7 +284,9 @@ func (r *Runner) AddTarget(target string) error {
 			target = ip.To4().String()
 		}
 		if r.options.Stream {
-			r.streamChannel <- Target{Cidr: iputil.ToCidr(target).String()}
+			if err := r.sendStreamTarget(ctx, Target{Cidr: iputil.ToCidr(target).String()}); err != nil {
+				return err
+			}
 		} else {
 			metadata := "ip"
 			if r.options.ReversePTR {
@@ -184,17 +317,26 @@ func (r *Runner) AddTarget(target string) error {
 	}
 
 	for _, ip := range ips {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if r.options.Stream {
 			if hasPort {
-				r.streamChannel <- Target{Ip: ip, Port: port}
+				if err := r.sendStreamTarget(ctx, Target{Ip: ip, Port: port}); err != nil {
+					return err
+				}
 				if len(r.options.Ports) > 0 {
-					r.streamChannel <- Target{Cidr: iputil.ToCidr(ip).String()}
+					if err := r.sendStreamTarget(ctx, Target{Cidr: iputil.ToCidr(ip).String()}); err != nil {
+						return err
+					}
 					if err := r.scanner.IPRanger.AddHostWithMetadata(joinHostPort(ip, ""), target); err != nil {
 						gologger.Warning().Msgf("%s\n", err)
 					}
 				}
 			} else {
-				r.streamChannel <- Target{Cidr: iputil.ToCidr(ip).String()}
+				if err := r.sendStreamTarget(ctx, Target{Cidr: iputil.ToCidr(ip).String()}); err != nil {
+					return err
+				}
 				if err := r.scanner.IPRanger.AddHostWithMetadata(joinHostPort(ip, port), target); err != nil {
 					gologger.Warning().Msgf("%s\n", err)
 				}

@@ -299,25 +299,22 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		loaded := make(chan struct{})
 		go func() {
 			defer close(loaded)
-			r.Load() //nolint
+			_ = r.loadContext(ctx)
 		}()
-		// Nobody receives the targets left once the scan is over, discard them as
-		// Load would block forever otherwise.
-		go func() {
-			<-ctx.Done()
-			for {
-				select {
-				case <-loaded:
-					return
-				case <-r.streamChannel:
-				}
-			}
+		// Nobody receives the targets left once the scan is over. The caller is
+		// free to close the runner afterwards, they must not be loading anymore.
+		defer func() {
+			cancel()
+			<-loaded
 		}()
-	} else {
-		err := r.Load()
-		if err != nil {
-			return err
-		}
+	} else if err := r.loadContext(ctx); err != nil && ctx.Err() == nil {
+		return err
+	}
+
+	// From here on, a cancelled scan returns without reporting its results: that's
+	// up to the caller, see ShowScanResultOnExit.
+	if ctx.Err() != nil {
+		return nil
 	}
 
 	// automatically adjust rate limit if proxy is used
@@ -374,6 +371,11 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 			sleepContext(ctx, time.Duration(r.options.WarmUpTime)*time.Second)
 		}
 
+		// the hosts found so far must neither be reported nor scanned
+		if ctx.Err() != nil {
+			return nil
+		}
+
 		// check if we should stop here or continue with full scan
 		if r.options.OnlyHostDiscovery {
 			r.handleOutput(r.scanner.HostDiscoveryResults)
@@ -426,6 +428,11 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 			}
 		}
 		r.wgscan.Wait()
+
+		if ctx.Err() != nil {
+			return nil
+		}
+
 		r.handleOutput(r.scanner.ScanResults)
 		return nil
 	case r.options.Stream && r.options.Passive: // stream passive
@@ -504,18 +511,26 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		}
 		r.wgscan.Wait()
 
+		if ctx.Err() != nil {
+			return nil
+		}
+
 		// Validate the hosts if the user has asked for second step validation
 		if r.options.Verify {
+			r.connectVerification(ctx)
 			// the ports found so far must not be reported without being verified
 			if ctx.Err() != nil {
 				return nil
 			}
-			r.ConnectVerification()
 		}
 
 		// handle nmap first to integrate service information
 		if err := r.handleNmap(); err != nil {
 			return err
+		}
+
+		if ctx.Err() != nil {
+			return nil
 		}
 
 		// then handle output with enhanced service information
@@ -571,6 +586,10 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 
 		// Retries are performed regardless of the previous scan results due to network unreliability
 		for currentRetry := 0; currentRetry < r.options.Retries; currentRetry++ {
+			if ctx.Err() != nil {
+				break
+			}
+
 			if currentRetry < r.options.ResumeCfg.Retry {
 				gologger.Debug().Msgf("Skipping Retry: %d\n", currentRetry)
 				continue
@@ -713,18 +732,26 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 
 		r.scanner.ListenHandler.Phase.Set(scan.Done)
 
+		if ctx.Err() != nil {
+			return nil
+		}
+
 		// Validate the hosts if the user has asked for second step validation
 		if r.options.Verify {
+			r.connectVerification(ctx)
 			// the ports found so far must not be reported without being verified
 			if ctx.Err() != nil {
 				return nil
 			}
-			r.ConnectVerification()
 		}
 
 		// handle nmap first to integrate service information
 		if err := r.handleNmap(); err != nil {
 			return err
+		}
+
+		if ctx.Err() != nil {
+			return nil
 		}
 
 		// then handle output with enhanced service information
@@ -899,10 +926,27 @@ func rateInterval(rate int) time.Duration {
 	return (time.Second + perSecond - 1) / perSecond
 }
 
+// ConnectVerification connects to the ports found and drops the closed ones
 func (r *Runner) ConnectVerification() {
+	r.connectVerification(context.Background())
+}
+
+// connectVerification is like ConnectVerification, but it gives up as soon as ctx
+// is done. The results are left untouched in that case, as the ports that were
+// not verified yet can't be told apart from the closed ones.
+func (r *Runner) connectVerification(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	// late responses must not add unverified ports to the results
 	r.scanner.ListenHandler.Phase.Set(scan.Done)
-	limiter := newRateLimiter(context.Background(), r.options.Rate)
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	limiter := newRateLimiter(ctx, r.options.Rate)
 	defer limiter.Stop()
 
 	// collect the hosts upfront, the scan results are locked while iterating
@@ -919,20 +963,34 @@ func (r *Runner) ConnectVerification() {
 
 	swg := sizedwaitgroup.New(scanConcurrency(r.options.Rate))
 	for _, hostResult := range hostResults {
-		swg.Add()
+		if ctx.Err() != nil {
+			break
+		}
+		if err := swg.AddWithContext(ctx); err != nil {
+			break
+		}
 		go func(hostResult *result.HostResult) {
 			defer swg.Done()
 
 			var verifiedPorts []*port.Port
 			for _, p := range hostResult.Ports {
-				limiter.Take()
+				if !limiter.TakeContext(ctx) {
+					return
+				}
 				verifiedPorts = append(verifiedPorts, r.scanner.ConnectVerify(hostResult.IP, []*port.Port{p})...)
+			}
+			if ctx.Err() != nil {
+				return
 			}
 			verifiedResult.SetPorts(hostResult.IP, verifiedPorts)
 		}(hostResult)
 	}
 
 	swg.Wait()
+
+	if ctx.Err() != nil {
+		return
+	}
 
 	r.scanner.ScanResults.Replace(verifiedResult)
 }
