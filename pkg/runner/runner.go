@@ -712,7 +712,7 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 						break
 					}
 					saveProgress(index)
-					go r.connectHostPort(ip, payload, port)
+					go r.connectHostPort(ctx, ip, payload, port)
 				} else {
 					saveProgress(index)
 				}
@@ -1158,18 +1158,27 @@ func (r *Runner) handleHostPort(ctx context.Context, host, payload string, p *po
 		return
 	}
 
-	r.connectHostPort(host, payload, p)
+	r.connectHostPort(ctx, host, payload, p)
 }
 
 // connectHostPort connects to a port, the caller must have acquired a slot of
 // wgscan, released here, and taken a token.
 //
 // It deliberately doesn't give up if the scan was cancelled after the token was
-// granted: the progress already includes this port, resuming would skip it.
-func (r *Runner) connectHostPort(host, payload string, p *port.Port) {
+// granted: the progress already includes this port, resuming would skip it. In stream
+// mode, which can't be resumed, there is no reason to wait for the connection instead.
+func (r *Runner) connectHostPort(ctx context.Context, host, payload string, p *port.Port) {
 	defer r.wgscan.Done()
 
-	open, err := r.scanner.ConnectPort(host, payload, p, r.options.GetTimeout())
+	var (
+		open bool
+		err  error
+	)
+	if r.options.Stream {
+		open, err = r.scanner.ConnectPortContext(ctx, host, payload, p, r.options.GetTimeout())
+	} else {
+		open, err = r.scanner.ConnectPort(host, payload, p, r.options.GetTimeout())
+	}
 	if open && err == nil {
 		r.scanner.ScanResults.AddPort(host, p)
 		// ignore OnReceive when verification is enabled

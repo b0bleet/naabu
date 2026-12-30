@@ -29,6 +29,10 @@ const inputBufferSize = 32 * 1024
 // already closed, as it happens once all the targets, or none of them, are loaded.
 var errStreamClosed = fmt.Errorf("the stream of targets is already closed: %w", io.ErrClosedPipe)
 
+// errPollUnsupported is returned when there is no way to wait for a file to be ready,
+// e.g. poll doesn't support terminals on some systems. Nothing was read from it.
+var errPollUnsupported = errors.New("the file can't be polled")
+
 // Load merges all the target sources into a file and pre-processes them
 func (r *Runner) Load() error {
 	return r.loadContext(context.Background())

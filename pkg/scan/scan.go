@@ -432,22 +432,29 @@ func GetInterfaceFromIP(ip net.IP) (*net.Interface, error) {
 
 // ConnectPort a single host and port
 func (s *Scanner) ConnectPort(host, payload string, p *port.Port, timeout time.Duration) (bool, error) {
+	return s.ConnectPortContext(context.Background(), host, payload, p, timeout)
+}
+
+// ConnectPortContext is like ConnectPort, but it gives up connecting as soon as ctx is
+// done, returning the reason. Once connected, it only takes timeout into account.
+func (s *Scanner) ConnectPortContext(ctx context.Context, host, payload string, p *port.Port, timeout time.Duration) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
 	hostport := net.JoinHostPort(host, fmt.Sprint(p.Port))
 	var (
 		err  error
 		conn net.Conn
 	)
 	if s.proxyDialer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), limits.TimeoutWithProxy(timeout))
-		defer cancel()
 		proxyDialer, ok := s.proxyDialer.(proxy.ContextDialer)
 		if !ok {
 			return false, errors.New("invalid proxy dialer")
 		}
-		conn, err = proxyDialer.DialContext(ctx, p.Protocol.String(), hostport)
-		if err != nil {
-			return false, err
-		}
+		dialCtx, cancel := context.WithTimeout(ctx, limits.TimeoutWithProxy(timeout))
+		defer cancel()
+		conn, err = proxyDialer.DialContext(dialCtx, p.Protocol.String(), hostport)
 	} else {
 		netDialer := net.Dialer{
 			Timeout: timeout,
@@ -457,14 +464,23 @@ func (s *Scanner) ConnectPort(host, payload string, p *port.Port, timeout time.D
 		} else if s.ListenHandler.SourceIP6 != nil {
 			netDialer.LocalAddr = &net.TCPAddr{IP: s.ListenHandler.SourceIP6}
 		}
-		conn, err = netDialer.Dial(p.Protocol.String(), hostport)
+		conn, err = netDialer.DialContext(ctx, p.Protocol.String(), hostport)
 	}
 	if err != nil {
+		// a dialer that was interrupted might just report that it timed out
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
 		return false, err
 	}
 	defer func() {
 		_ = conn.Close()
 	}()
+
+	// it might have been cancelled right after connecting
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
 	// udp needs data probe
 	switch p.Protocol {

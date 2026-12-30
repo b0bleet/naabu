@@ -21,10 +21,6 @@ import (
 // deadlines, see https://github.com/golang/go/issues/24164.
 const pollMissesHangup = runtime.GOOS == "darwin" || runtime.GOOS == "ios"
 
-// errPollUnsupported is returned when there is no way to wait for a file to be ready,
-// e.g. poll doesn't support terminals on some systems. Nothing was read from it.
-var errPollUnsupported = errors.New("the file can't be polled")
-
 // openNamedPipe opens a named pipe for reading and waits for somebody to write to it.
 // It gives up as soon as ctx is done, returning the reason.
 //
