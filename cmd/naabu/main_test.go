@@ -506,6 +506,7 @@ func TestSignalShutdownBlockedLoggerWithResults(t *testing.T) {
 				strings.Contains(logs.String(), "Received signal") &&
 				strings.Contains(logs.String(), "Creating resume file")
 		}, 10*time.Second, time.Millisecond, "something is still blocked: %s", logs)
+		require.NoError(t, naabuRunner.Close())
 	}()
 
 	startedAt := time.Now()
@@ -676,6 +677,8 @@ func TestSignalShutdownLoggerBlockedWhileReporting(t *testing.T) {
 					return len(log.all()) == 2 && results.Load() == 1 && naabuRunner.ResultsReported() &&
 						strings.Contains(logs.String(), "Creating resume file")
 				}, 10*time.Second, time.Millisecond, "something is still blocked: %s", logs)
+				// it was given up while still in use: some systems can't remove files that are open
+				require.NoError(t, naabuRunner.Close())
 			}()
 
 			var took time.Duration

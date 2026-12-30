@@ -2449,6 +2449,10 @@ func TestRunEnumerationCancelOutputFileSemantics(t *testing.T) {
 	for _, existing := range []bool{true, false} {
 		for _, tt := range links {
 			t.Run(fmt.Sprintf("symlink_%s_existing_%t", tt.name, existing), func(t *testing.T) {
+				if tt.name == "through_folder" && runtime.GOOS == "windows" {
+					t.Skip("paths are simplified by the system")
+				}
+
 				root := t.TempDir()
 				for _, dir := range []string{"links", "files/nested"} {
 					require.NoError(t, os.MkdirAll(filepath.Join(root, dir), 0o755))
@@ -4220,4 +4224,125 @@ func TestStreamCancelBlockingInputNoTempFileOrStolenBytes(t *testing.T) {
 		assert.Contains(t, lines, fmt.Sprintf("%s%q", stdinHelperEcho, stdinHelperData),
 			"the data written after the cancellation was not read")
 	})
+}
+
+// stalledProxy is a SOCKS5 proxy that doesn't reply until it's released: meanwhile connecting
+// through it takes as long as the timeout, no matter the system.
+type stalledProxy struct {
+	address  string
+	accepted atomic.Int64  // connections received
+	released chan struct{} // closed by release
+	release  func()        // from then on, any port of any host looks open
+}
+
+// listenStalledProxy starts a proxy on 127.0.0.1 until the end of the test
+func listenStalledProxy(t *testing.T) *stalledProxy {
+	t.Helper()
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	proxy := &stalledProxy{address: listener.Addr().String(), released: make(chan struct{})}
+	proxy.release = sync.OnceFunc(func() { close(proxy.released) })
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			proxy.accepted.Add(1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				proxy.serve(conn)
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		proxy.release()
+		wg.Wait()
+	})
+	return proxy
+}
+
+func (p *stalledProxy) serve(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+
+	<-p.released
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	// each request, which is always of the same size, with its reply
+	for _, step := range []struct {
+		request int
+		reply   []byte
+	}{
+		{request: 3, reply: []byte{5, 0}},                          // no authentication
+		{request: 10, reply: []byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}}, // connected to an ipv4 address
+	} {
+		if _, err := io.ReadFull(conn, make([]byte, step.request)); err != nil {
+			return
+		}
+		if _, err := conn.Write(step.reply); err != nil {
+			return
+		}
+	}
+}
+
+// startStalledScan starts scanning a port through a proxy and waits for the connection to
+// be in progress.
+func startStalledScan(t *testing.T, proxy *stalledProxy, stream bool) (*Runner, *runningEnumeration) {
+	t.Helper()
+
+	runner, err := NewRunner(&Options{
+		Host:      []string{"127.0.0.1"},
+		Ports:     "80",
+		ScanType:  ConnectScan,
+		Stream:    stream,
+		Proxy:     proxy.address,
+		Rate:      1000,
+		Retries:   1,
+		Timeout:   5 * time.Second,
+		Silent:    true,
+		OnReceive: func(*result.HostResult) {},
+	})
+	require.NoError(t, err)
+
+	enumeration := startEnumeration(t, context.Background(), runner)
+	require.Eventually(t, func() bool { return proxy.accepted.Load() > 0 },
+		10*time.Second, time.Millisecond, "nothing connected to the proxy")
+	return runner, enumeration
+}
+
+// TestActiveStreamCancelInterruptsDial checks that the active stream mode doesn't wait for
+// the connections in progress once it's cancelled: there is no progress to preserve, since
+// it can't be resumed.
+func TestActiveStreamCancelInterruptsDial(t *testing.T) {
+	runner, enumeration := startStalledScan(t, listenStalledProxy(t), true)
+
+	assert.Less(t, enumeration.cancelAndWait(t), time.Second, "the connection in progress was waited for")
+	assert.Empty(t, scannedPorts(runner), "the port was not reached")
+	require.NoError(t, runner.Close())
+}
+
+// TestConnectScanCancelWaitsForDial checks that any other mode does wait for them instead:
+// the progress already includes the port, resuming the scan would skip it.
+func TestConnectScanCancelWaitsForDial(t *testing.T) {
+	proxy := listenStalledProxy(t)
+	runner, enumeration := startStalledScan(t, proxy, false)
+
+	enumeration.cancel()
+	select {
+	case err := <-enumeration.done:
+		require.FailNowf(t, "the connection in progress was not waited for", "returned %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	proxy.release()
+	enumeration.wait(t)
+	assert.Equal(t, []string{"127.0.0.1:80"}, scannedPorts(runner), "the port is skipped once resumed, but it was not found")
+	require.NoError(t, runner.Close())
 }
