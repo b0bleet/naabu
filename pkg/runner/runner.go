@@ -67,6 +67,8 @@ type Runner struct {
 	outputStarted        atomic.Bool // the results were, or are being, reported
 	outputReported       atomic.Bool // the results were reported, without errors
 	verificationComplete atomic.Bool // the results only include verified ports
+
+	outputProgress atomic.Int64 // increased while the results are being reported
 }
 
 type Target struct {
@@ -294,6 +296,7 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 	r.outputStarted.Store(false)
 	r.outputReported.Store(false)
 	r.verificationComplete.Store(false)
+	r.outputProgress.Store(0)
 
 	if privileges.IsPrivileged && r.options.ScanType == SynScan {
 		// Set values if those were specified via cli, errors are fatal
@@ -902,6 +905,14 @@ func (r *Runner) ResultsReported() bool {
 	return r.outputReported.Load()
 }
 
+// OutputProgress returns a number that changes as long as the results of the last
+// enumeration are being reported. There is no way to tell how long that takes, as it depends
+// on how many they are, on OnResult and on who reads the logs: if the number stays the same
+// for a while then one of them is likely blocked. It can be called at any time.
+func (r *Runner) OutputProgress() int64 {
+	return r.outputProgress.Load()
+}
+
 // reportOutputOnce reports the results of the current enumeration, unless it was
 // already attempted. The output file would be replaced, and OnResult called again.
 func (r *Runner) reportOutputOnce(results *result.Result) {
@@ -1265,9 +1276,11 @@ func (r *Runner) handleOutput(scanResults *result.Result) error {
 		fileBuf bytes.Buffer // what the output file is going to contain
 		fileErr error        // the first one, fileBuf is not complete
 	)
+	r.outputProgress.Add(1)
 
 	if r.options.Verify {
 		for hostResult := range scanResults.GetIPsPorts() {
+			r.outputProgress.Add(1)
 			r.scanner.OnReceive(hostResult)
 		}
 	}
@@ -1285,6 +1298,9 @@ func (r *Runner) handleOutput(scanResults *result.Result) error {
 	switch {
 	case scanResults.HasIPsPorts():
 		for hostResult := range scanResults.GetIPsPorts() {
+			// looking for its mac address might have taken a while
+			r.outputProgress.Add(1)
+
 			dt, err := r.scanner.IPRanger.GetHostsByIP(hostResult.IP)
 			if err != nil {
 				continue
@@ -1397,11 +1413,14 @@ func (r *Runner) handleOutput(scanResults *result.Result) error {
 				if r.options.OnResult != nil {
 					r.options.OnResult(&result.HostResult{Host: host, IP: hostResult.IP, Ports: hostResult.Ports})
 				}
+				r.outputProgress.Add(1)
 			}
 			csvFileHeaderEnabled = false
 		}
 	case scanResults.HasIPS():
 		for hostIP := range scanResults.GetIPs() {
+			r.outputProgress.Add(1)
+
 			dt, err := r.scanner.IPRanger.GetHostsByIP(hostIP)
 			if err != nil {
 				continue
@@ -1471,6 +1490,7 @@ func (r *Runner) handleOutput(scanResults *result.Result) error {
 				if r.options.OnResult != nil {
 					r.options.OnResult(&result.HostResult{Host: host, IP: hostIP})
 				}
+				r.outputProgress.Add(1)
 			}
 		}
 	}
@@ -1481,6 +1501,7 @@ func (r *Runner) handleOutput(scanResults *result.Result) error {
 	if fileErr != nil { // already logged
 		return fileErr
 	}
+	r.outputProgress.Add(1)
 	return writeOutputFile(output, fileBuf.Bytes())
 }
 

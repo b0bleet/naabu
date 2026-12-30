@@ -168,25 +168,67 @@ func runBounded(limit time.Duration, fn func()) bool {
 	}
 }
 
-// showPartialResults shows the results of an interrupted enumeration, for up to limit, and
-// returns whether it's done. OnResult and the output file might take forever, and so do the
-// logs, that might get blocked in the meantime. If they already are it's hopeless, as the
-// results are shown in the same way: they are not given more than shutdownBlockedTimeout.
+// runUntilStalled calls fn and waits for it to return for as long as it takes, unless the
+// value returned by progress stays the same for stallLimit: then fn is left running in
+// background. It returns whether it completed.
+func runUntilStalled(stallLimit time.Duration, progress func() int64, fn func()) bool {
+	lastProgress, lastActivity := progress(), time.Now()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+
+	pollInterval := max(min(stallLimit/4, 50*time.Millisecond), time.Millisecond)
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return true
+		case <-ticker.C:
+		}
+
+		if current := progress(); current != lastProgress {
+			lastProgress, lastActivity = current, time.Now()
+			continue
+		}
+		if time.Since(lastActivity) < stallLimit {
+			continue
+		}
+		// select picks randomly when both are ready, it might have completed
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+// showPartialResults shows the results of an interrupted enumeration and returns whether
+// it's done. That takes as long as needed, since the output file is only written at the end:
+// they are only given up once there is no progress for limit. OnResult and the output file
+// might take forever, and so do the logs, that might get blocked in the meantime. If they
+// already are it's hopeless, as the results are shown in the same way: they are not given
+// more than shutdownBlockedTimeout without any progress.
 func showPartialResults(naabuRunner *runner.Runner, limit time.Duration) bool {
 	if pendingLogs.Load() > 0 {
 		limit = min(limit, shutdownBlockedTimeout)
 	}
-	return runBounded(limit, naabuRunner.ShowScanResultOnExit)
+	return runUntilStalled(limit, naabuRunner.OutputProgress, naabuRunner.ShowScanResultOnExit)
 }
 
 // interruptCleanup shows the results found so far by an interrupted enumeration, saves
 // its progress and closes the runner. If the enumeration didn't stop it's still using
 // the runner: the results are not shown and only its temporary file is removed. The same
-// applies if it's not possible to show the results within shutdownWaitTimeout, or showLimit
-// if specified.
+// applies if showing the results doesn't make any progress for shutdownWaitTimeout, or
+// showLimit if specified.
 //
 // A resumed scan doesn't report the ports found by the interrupted one. If they were
 // not reported by the latter either, the progress is discarded: they would be lost.
+// Regardless of the progress, an output file that was not written is always logged.
 func interruptCleanup(stopped bool, options *runner.Options, naabuRunner *runner.Runner, showLimit ...time.Duration) {
 	if stopped && naabuRunner != nil {
 		limit := shutdownWaitTimeout
@@ -196,15 +238,19 @@ func interruptCleanup(stopped bool, options *runner.Options, naabuRunner *runner
 		stopped = showPartialResults(naabuRunner, limit)
 	}
 
+	startOver := !stopped || (naabuRunner != nil && !naabuRunner.ResultsReported())
+	outputMissing := startOver && options != nil && options.Output != ""
+
 	// Try to save resume config if needed, it can be used concurrently
 	if options != nil && options.ResumeCfg != nil && options.ResumeCfg.ShouldSaveResume() {
 		resumeCfg := options.ResumeCfg
-		startOver := !stopped || (naabuRunner != nil && !naabuRunner.ResultsReported())
 		if startOver {
 			resumeCfg = runner.NewResumeCfg()
 		}
 		logBounded(shutdownLogTimeout, func() {
-			if startOver {
+			if outputMissing {
+				gologger.Error().Msgf("The results were not written to %s, the scan will start over once resumed\n", options.Output)
+			} else if startOver {
 				gologger.Info().Msgf("The results were not reported, the scan will start over once resumed\n")
 			}
 			gologger.Info().Msgf("Creating resume file: %s\n", runner.DefaultResumeFilePath())
@@ -214,6 +260,10 @@ func interruptCleanup(stopped bool, options *runner.Options, naabuRunner *runner
 				gologger.Error().Msgf("Couldn't create resume file: %s\n", err)
 			})
 		}
+	} else if outputMissing { // there is nothing to resume
+		logBounded(shutdownLogTimeout, func() {
+			gologger.Error().Msgf("The results were not written to %s\n", options.Output)
+		})
 	}
 
 	if naabuRunner == nil {
