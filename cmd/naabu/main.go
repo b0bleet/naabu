@@ -168,27 +168,32 @@ func runBounded(limit time.Duration, fn func()) bool {
 	}
 }
 
-// showPartialResults shows the results of an interrupted enumeration and returns whether
-// it's done. That takes as long as OnResult and the output file require, but it's hopeless
-// if the logs are blocked: the results are shown in the same way.
-func showPartialResults(naabuRunner *runner.Runner) bool {
-	if pendingLogs.Load() == 0 {
-		naabuRunner.ShowScanResultOnExit()
-		return true
+// showPartialResults shows the results of an interrupted enumeration, for up to limit, and
+// returns whether it's done. OnResult and the output file might take forever, and so do the
+// logs, that might get blocked in the meantime. If they already are it's hopeless, as the
+// results are shown in the same way: they are not given more than shutdownBlockedTimeout.
+func showPartialResults(naabuRunner *runner.Runner, limit time.Duration) bool {
+	if pendingLogs.Load() > 0 {
+		limit = min(limit, shutdownBlockedTimeout)
 	}
-	return runBounded(shutdownBlockedTimeout, naabuRunner.ShowScanResultOnExit)
+	return runBounded(limit, naabuRunner.ShowScanResultOnExit)
 }
 
 // interruptCleanup shows the results found so far by an interrupted enumeration, saves
 // its progress and closes the runner. If the enumeration didn't stop it's still using
-// the runner: the results are not shown and only its temporary files are removed. The same
-// applies if it's not possible to show the results.
+// the runner: the results are not shown and only its temporary file is removed. The same
+// applies if it's not possible to show the results within shutdownWaitTimeout, or showLimit
+// if specified.
 //
 // A resumed scan doesn't report the ports found by the interrupted one. If they were
 // not reported by the latter either, the progress is discarded: they would be lost.
-func interruptCleanup(stopped bool, options *runner.Options, naabuRunner *runner.Runner) {
+func interruptCleanup(stopped bool, options *runner.Options, naabuRunner *runner.Runner, showLimit ...time.Duration) {
 	if stopped && naabuRunner != nil {
-		stopped = showPartialResults(naabuRunner)
+		limit := shutdownWaitTimeout
+		if len(showLimit) > 0 {
+			limit = showLimit[0]
+		}
+		stopped = showPartialResults(naabuRunner, limit)
 	}
 
 	// Try to save resume config if needed, it can be used concurrently
@@ -219,11 +224,6 @@ func interruptCleanup(stopped bool, options *runner.Options, naabuRunner *runner
 		if err := naabuRunner.CleanupTargetsFile(); err != nil {
 			logBounded(shutdownLogTimeout, func() {
 				gologger.Error().Msgf("Couldn't remove the temporary file with the targets: %s\n", err)
-			})
-		}
-		if err := naabuRunner.CleanupOutputTempFile(); err != nil {
-			logBounded(shutdownLogTimeout, func() {
-				gologger.Error().Msgf("Couldn't remove the temporary file with the results: %s\n", err)
 			})
 		}
 		return

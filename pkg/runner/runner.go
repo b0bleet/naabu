@@ -67,9 +67,6 @@ type Runner struct {
 	outputStarted        atomic.Bool // the results were, or are being, reported
 	outputReported       atomic.Bool // the results were reported, without errors
 	verificationComplete atomic.Bool // the results only include verified ports
-
-	outputTempFileMu sync.Mutex // guards outputTempFile
-	outputTempFile   string     // file with the results not reported yet, if any
 }
 
 type Target struct {
@@ -917,34 +914,9 @@ func (r *Runner) reportOutputOnce(results *result.Result) {
 	}
 }
 
-func (r *Runner) setOutputTempFile(path string) {
-	r.outputTempFileMu.Lock()
-	defer r.outputTempFileMu.Unlock()
-
-	r.outputTempFile = path
-}
-
-// CleanupOutputTempFile removes the temporary file with the results that are still being
-// reported, if any. It's meant to be called, at any time and more than once, if the process
-// is forced to exit: the output file might not be written afterwards.
-func (r *Runner) CleanupOutputTempFile() error {
-	r.outputTempFileMu.Lock()
-	path := r.outputTempFile
-	r.outputTempFile = ""
-	r.outputTempFileMu.Unlock()
-
-	if path == "" {
-		return nil
-	}
-	return os.RemoveAll(path)
-}
-
 // Close runner instance
 func (r *Runner) Close() error {
 	if err := r.CleanupTargetsFile(); err != nil {
-		return err
-	}
-	if err := r.CleanupOutputTempFile(); err != nil {
 		return err
 	}
 	if err := r.scanner.IPRanger.Hosts.Close(); err != nil {
@@ -1283,11 +1255,15 @@ func (r *Runner) SetInterface(interfaceName string) error {
 
 // handleOutput reports the results. The errors that prevent any of them from being part of
 // the output file are logged, the first one is returned too.
+//
+// The output file is neither created nor changed until all of them are ready to be written:
+// OnResult and the logs can take an arbitrary amount of time, in which the process might be
+// forced to exit.
 func (r *Runner) handleOutput(scanResults *result.Result) error {
 	var (
-		file   *outputFile // nil if there is no output file
-		err    error
-		output string
+		output  = r.options.Output
+		fileBuf bytes.Buffer // what the output file is going to contain
+		fileErr error        // the first one, fileBuf is not complete
 	)
 
 	if r.options.Verify {
@@ -1296,25 +1272,13 @@ func (r *Runner) handleOutput(scanResults *result.Result) error {
 		}
 	}
 
-	// In case the user has given an output file, write all the found
-	// ports to the output file.
-	if r.options.Output != "" {
-		output = r.options.Output
-
+	if output != "" {
 		// create path if not existing
 		outputFolder := filepath.Dir(output)
 		if mkdirErr := os.MkdirAll(outputFolder, 0700); mkdirErr != nil {
 			gologger.Error().Msgf("Could not create output folder %s: %s\n", outputFolder, mkdirErr)
 			return mkdirErr
 		}
-
-		file, err = createOutputFile(output, r.setOutputTempFile)
-		if err != nil {
-			gologger.Error().Msgf("Could not create file %s: %s\n", output, err)
-			return err
-		}
-		// only has effect if it's not committed, e.g. because OnResult panicked
-		defer file.discard()
 	}
 	csvFileHeaderEnabled := true
 
@@ -1414,16 +1378,19 @@ func (r *Runner) handleOutput(scanResults *result.Result) error {
 				}
 
 				// file output
-				if file != nil {
+				if output != "" {
 					if r.options.JSON {
-						err = WriteJSONOutputWithMac(host, hostResult.IP, hostResult.MacAddress, hostResult.Ports, r.options.OutputCDN, isCDNIP, cdnName, r.options.ExcludeOutputFields, file)
+						err = WriteJSONOutputWithMac(host, hostResult.IP, hostResult.MacAddress, hostResult.Ports, r.options.OutputCDN, isCDNIP, cdnName, r.options.ExcludeOutputFields, &fileBuf)
 					} else if r.options.CSV {
-						err = WriteCsvOutputWithMac(host, hostResult.IP, hostResult.MacAddress, hostResult.Ports, r.options.OutputCDN, isCDNIP, cdnName, csvFileHeaderEnabled, r.options.ExcludeOutputFields, file)
+						err = WriteCsvOutputWithMac(host, hostResult.IP, hostResult.MacAddress, hostResult.Ports, r.options.OutputCDN, isCDNIP, cdnName, csvFileHeaderEnabled, r.options.ExcludeOutputFields, &fileBuf)
 					} else {
-						err = WriteHostOutput(host, hostResult.Ports, r.options.OutputCDN, cdnName, file)
+						err = WriteHostOutput(host, hostResult.Ports, r.options.OutputCDN, cdnName, &fileBuf)
 					}
 					if err != nil {
 						gologger.Error().Msgf("Could not write results to file %s for %s: %s\n", output, host, err)
+						if fileErr == nil {
+							fileErr = err
+						}
 					}
 				}
 
@@ -1472,6 +1439,9 @@ func (r *Runner) handleOutput(scanResults *result.Result) error {
 					b, err := data.JSON(r.options.ExcludeOutputFields)
 					if err != nil {
 						gologger.Error().Msgf("Could not encode the result of %s: %s\n", host, err)
+						if fileErr == nil {
+							fileErr = err
+						}
 						break
 					}
 					buffer.Write(append(b, '\n'))
@@ -1494,10 +1464,8 @@ func (r *Runner) handleOutput(scanResults *result.Result) error {
 					gologger.Silent().Msgf("%s", buffer.String())
 				}
 				// file output
-				if file != nil {
-					if _, err := file.Write(buffer.Bytes()); err != nil {
-						gologger.Error().Msgf("Could not write results to file %s for %s: %s\n", output, host, err)
-					}
+				if output != "" {
+					fileBuf.Write(buffer.Bytes())
 				}
 
 				if r.options.OnResult != nil {
@@ -1507,13 +1475,32 @@ func (r *Runner) handleOutput(scanResults *result.Result) error {
 		}
 	}
 
-	if file != nil {
-		if err := file.commit(); err != nil {
-			gologger.Error().Msgf("Could not write file %s: %s\n", output, err)
-			return err
-		}
+	if output == "" {
+		return nil
 	}
-	return nil
+	if fileErr != nil { // already logged
+		return fileErr
+	}
+	return writeOutputFile(output, fileBuf.Bytes())
+}
+
+// writeOutputFile replaces the content of the output file, which is created if needed. It's
+// up to the system to find what the path refers to, whether it can be written to and how: it
+// might be a link, in a folder shared with other users, or not even a regular file.
+func writeOutputFile(path string, content []byte) error {
+	file, err := os.Create(path)
+	if err != nil {
+		gologger.Error().Msgf("Could not create file %s: %s\n", path, err)
+		return err
+	}
+	_, err = file.Write(content)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		gologger.Error().Msgf("Could not write file %s: %s\n", path, err)
+	}
+	return err
 }
 
 func ipMatchesIpVersions(ip string, ipVersions ...string) bool {
