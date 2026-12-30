@@ -1454,15 +1454,14 @@ func TestRunEnumerationCancelSkipsOutputAndNmap(t *testing.T) {
 	t.Run("default", func(t *testing.T) {
 		counter, portList := newConnCounter(t, listeners)
 		options := &Options{
-			Host:              []string{"127.0.0.1"},
-			Ports:             portList,
-			ScanType:          ConnectScan,
-			Rate:              10, // one connection every 100ms
-			Retries:           1,
-			SkipHostDiscovery: true,
-			Timeout:           2 * time.Second,
-			Silent:            true,
-			OnReceive:         func(*result.HostResult) {},
+			Host:      []string{"127.0.0.1"},
+			Ports:     portList,
+			ScanType:  ConnectScan,
+			Rate:      10, // one connection every 100ms
+			Retries:   1,
+			Timeout:   2 * time.Second,
+			Silent:    true,
+			OnReceive: func(*result.HostResult) {},
 		}
 		report := trackReport(t, options)
 		report.installFakeNmap(t, options)
@@ -1484,17 +1483,16 @@ func TestRunEnumerationCancelSkipsOutputAndNmap(t *testing.T) {
 	t.Run("active_stream", func(t *testing.T) {
 		counter, portList := newConnCounter(t, listeners)
 		options := &Options{
-			Host:              []string{"127.0.0.1"},
-			Ports:             portList,
-			ScanType:          ConnectScan,
-			Stream:            true,
-			Passive:           false,
-			Rate:              10, // one connection every 100ms
-			Retries:           1,
-			SkipHostDiscovery: true,
-			Timeout:           2 * time.Second,
-			Silent:            true,
-			OnReceive:         func(*result.HostResult) {},
+			Host:      []string{"127.0.0.1"},
+			Ports:     portList,
+			ScanType:  ConnectScan,
+			Stream:    true,
+			Passive:   false,
+			Rate:      10, // one connection every 100ms
+			Retries:   1,
+			Timeout:   2 * time.Second,
+			Silent:    true,
+			OnReceive: func(*result.HostResult) {},
 		}
 		report := trackReport(t, options)
 
@@ -1515,16 +1513,15 @@ func TestRunEnumerationCancelSkipsOutputAndNmap(t *testing.T) {
 	// any external service: only ranges are looked up, not single ports.
 	newPassiveOptions := func() *Options {
 		return &Options{
-			Host:              []string{"127.0.0.1:80"},
-			ScanType:          ConnectScan,
-			Stream:            true,
-			Passive:           true,
-			Rate:              10,
-			Retries:           1,
-			SkipHostDiscovery: true,
-			Timeout:           2 * time.Second,
-			Silent:            true,
-			OnReceive:         func(*result.HostResult) {},
+			Host:      []string{"127.0.0.1:80"},
+			ScanType:  ConnectScan,
+			Stream:    true,
+			Passive:   true,
+			Rate:      10,
+			Retries:   1,
+			Timeout:   2 * time.Second,
+			Silent:    true,
+			OnReceive: func(*result.HostResult) {},
 		}
 	}
 
@@ -1640,18 +1637,17 @@ func TestRunEnumerationCancelNotRequestedStillReports(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			_, portList := newConnCounter(t, 3)
 			options := &Options{
-				Host:              []string{"127.0.0.1"},
-				Ports:             portList,
-				ScanType:          ConnectScan,
-				Stream:            tt.stream,
-				Passive:           tt.passive,
-				Rate:              100,
-				Retries:           1,
-				WarmUpTime:        1,
-				SkipHostDiscovery: true,
-				Timeout:           2 * time.Second,
-				Silent:            true,
-				OnReceive:         func(*result.HostResult) {},
+				Host:       []string{"127.0.0.1"},
+				Ports:      portList,
+				ScanType:   ConnectScan,
+				Stream:     tt.stream,
+				Passive:    tt.passive,
+				Rate:       100,
+				Retries:    1,
+				WarmUpTime: 1,
+				Timeout:    2 * time.Second,
+				Silent:     true,
+				OnReceive:  func(*result.HostResult) {},
 			}
 			if tt.passive {
 				// not looked up on external services, unlike ranges
@@ -1691,15 +1687,14 @@ func TestRunEnumerationCancelPreCancelledSkipsTempFile(t *testing.T) {
 	tmpDir := isolateTempDir(t)
 	counter, portList := newConnCounter(t, 3)
 	options := &Options{
-		Host:              []string{"127.0.0.1"},
-		Ports:             portList,
-		ScanType:          ConnectScan,
-		Rate:              10,
-		Retries:           1,
-		SkipHostDiscovery: true,
-		Timeout:           2 * time.Second,
-		Silent:            true,
-		OnReceive:         func(*result.HostResult) {},
+		Host:      []string{"127.0.0.1"},
+		Ports:     portList,
+		ScanType:  ConnectScan,
+		Rate:      10,
+		Retries:   1,
+		Timeout:   2 * time.Second,
+		Silent:    true,
+		OnReceive: func(*result.HostResult) {},
 	}
 	report := trackReport(t, options)
 	report.installFakeNmap(t, options)
@@ -1727,15 +1722,14 @@ func TestRunEnumerationCancelWhileLoadingTargets(t *testing.T) {
 	tmpDir := isolateTempDir(t)
 	counter, portList := newConnCounter(t, 3)
 	options := &Options{
-		Host:              []string{"127.0.0.1"},
-		Ports:             portList,
-		ScanType:          ConnectScan,
-		Rate:              10,
-		Retries:           1,
-		SkipHostDiscovery: true,
-		Timeout:           2 * time.Second,
-		Silent:            true,
-		OnReceive:         func(*result.HostResult) {},
+		Host:      []string{"127.0.0.1"},
+		Ports:     portList,
+		ScanType:  ConnectScan,
+		Rate:      10,
+		Retries:   1,
+		Timeout:   2 * time.Second,
+		Silent:    true,
+		OnReceive: func(*result.HostResult) {},
 	}
 	report := trackReport(t, options)
 
@@ -1776,17 +1770,16 @@ func TestRunEnumerationCancelDuringNmapStopsNmapAndDoesNotRelaunch(t *testing.T)
 		t.Run(tt.name, func(t *testing.T) {
 			_, openPort := newConnCounter(t, 1)
 			options := &Options{
-				Host:              []string{"127.0.0.1"},
-				Ports:             openPort,
-				ScanType:          ConnectScan,
-				Rate:              100,
-				Retries:           1,
-				WarmUpTime:        1,
-				SkipHostDiscovery: true,
-				Timeout:           2 * time.Second,
-				Silent:            true,
-				Verify:            tt.verify,
-				OnReceive:         func(*result.HostResult) {},
+				Host:       []string{"127.0.0.1"},
+				Ports:      openPort,
+				ScanType:   ConnectScan,
+				Rate:       100,
+				Retries:    1,
+				WarmUpTime: 1,
+				Timeout:    2 * time.Second,
+				Silent:     true,
+				Verify:     tt.verify,
+				OnReceive:  func(*result.HostResult) {},
 			}
 			if tt.passive {
 				// not looked up on external services, unlike ranges
@@ -1890,17 +1883,16 @@ func TestRunEnumerationCancelDuringNmapHostCollectionStopsPromptly(t *testing.T)
 	}
 	var reported []string // calls to OnResult never overlap
 	options := &Options{
-		Host:              targets,
-		ScanType:          ConnectScan,
-		Rate:              100,
-		Retries:           1,
-		WarmUpTime:        1,
-		SkipHostDiscovery: true,
-		Timeout:           2 * time.Second,
-		Silent:            true,
-		Stream:            true,
-		Passive:           true,
-		OnReceive:         func(*result.HostResult) {},
+		Host:       targets,
+		ScanType:   ConnectScan,
+		Rate:       100,
+		Retries:    1,
+		WarmUpTime: 1,
+		Timeout:    2 * time.Second,
+		Silent:     true,
+		Stream:     true,
+		Passive:    true,
+		OnReceive:  func(*result.HostResult) {},
 	}
 	report := trackReport(t, options)
 	options.OnResult = func(hostResult *result.HostResult) {
@@ -1959,18 +1951,17 @@ func TestRunEnumerationCancelDuringOutputDoesNotDuplicate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			_, portList := newConnCounter(t, 3)
 			options := &Options{
-				Host:              []string{"127.0.0.1"},
-				Ports:             portList,
-				ScanType:          ConnectScan,
-				Stream:            tt.stream,
-				Passive:           tt.passive,
-				Rate:              100,
-				Retries:           1,
-				WarmUpTime:        1,
-				SkipHostDiscovery: true,
-				Timeout:           2 * time.Second,
-				Silent:            true,
-				OnReceive:         func(*result.HostResult) {},
+				Host:       []string{"127.0.0.1"},
+				Ports:      portList,
+				ScanType:   ConnectScan,
+				Stream:     tt.stream,
+				Passive:    tt.passive,
+				Rate:       100,
+				Retries:    1,
+				WarmUpTime: 1,
+				Timeout:    2 * time.Second,
+				Silent:     true,
+				OnReceive:  func(*result.HostResult) {},
 			}
 			if tt.passive {
 				// not looked up on external services, unlike ranges
@@ -2026,17 +2017,16 @@ func TestRunEnumerationCancelVerifyInterruptDoesNotReportUnverified(t *testing.T
 			var received atomic.Int64
 			counter, openPorts := newConnCounter(t, listeners)
 			options := &Options{
-				Host:              []string{"127.0.0.1"},
-				Ports:             openPorts,
-				ScanType:          ConnectScan,
-				Rate:              10, // one connection every 100ms
-				Retries:           1,
-				WarmUpTime:        1,
-				SkipHostDiscovery: true,
-				Timeout:           2 * time.Second,
-				Silent:            true,
-				Verify:            true,
-				OnReceive:         func(*result.HostResult) { received.Add(1) },
+				Host:       []string{"127.0.0.1"},
+				Ports:      openPorts,
+				ScanType:   ConnectScan,
+				Rate:       10, // one connection every 100ms
+				Retries:    1,
+				WarmUpTime: 1,
+				Timeout:    2 * time.Second,
+				Silent:     true,
+				Verify:     true,
+				OnReceive:  func(*result.HostResult) { received.Add(1) },
 			}
 			if passive {
 				// not looked up on external services, unlike ranges
@@ -2151,7 +2141,6 @@ func newOutputRunner(t *testing.T, options *Options, hosts []string) (runner *Ru
 	options.Rate = 100
 	options.Retries = 1
 	options.WarmUpTime = 1
-	options.SkipHostDiscovery = true
 	options.Timeout = 2 * time.Second
 	options.Silent = true
 	options.OnReceive = func(*result.HostResult) {}
@@ -3161,7 +3150,7 @@ func TestRunEnumerationCancelNmapServiceInfoDoesNotLockResults(t *testing.T) {
 
 	before := runtime.NumGoroutine()
 	select {
-	case <-async(func() error {
+	case err := <-async(func() error {
 		for i := 0; i < calls; i++ {
 			runner.updatePortWithServiceInfo(hostIP(i), &port.Port{
 				Port:     80,
@@ -3172,6 +3161,7 @@ func TestRunEnumerationCancelNmapServiceInfoDoesNotLockResults(t *testing.T) {
 		runner.scanner.ScanResults.AddPort(hostIP(0), &port.Port{Port: 443, Protocol: protocol.TCP})
 		return nil
 	}):
+		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "deadlock: the results are still locked")
 	}
@@ -3194,16 +3184,15 @@ func newVerificationRunner(t *testing.T, rate int, portList string) (*Runner, []
 	t.Helper()
 
 	runner, err := NewRunner(&Options{
-		Host:              []string{"127.0.0.1"},
-		Ports:             portList,
-		ScanType:          ConnectScan,
-		Rate:              rate,
-		Retries:           1,
-		SkipHostDiscovery: true,
-		Timeout:           2 * time.Second,
-		Silent:            true,
-		Verify:            true,
-		OnReceive:         func(*result.HostResult) {},
+		Host:      []string{"127.0.0.1"},
+		Ports:     portList,
+		ScanType:  ConnectScan,
+		Rate:      rate,
+		Retries:   1,
+		Timeout:   2 * time.Second,
+		Silent:    true,
+		Verify:    true,
+		OnReceive: func(*result.HostResult) {},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -3304,17 +3293,16 @@ func TestConnectVerificationRunEnumerationCancelDuringVerification(t *testing.T)
 
 	var received atomic.Int64
 	options := &Options{
-		Host:              []string{"127.0.0.1"},
-		Ports:             portList,
-		ScanType:          ConnectScan,
-		Rate:              10, // one connection every 100ms
-		Retries:           1,
-		WarmUpTime:        1,
-		SkipHostDiscovery: true,
-		Timeout:           2 * time.Second,
-		Silent:            true,
-		Verify:            true,
-		OnReceive:         func(*result.HostResult) { received.Add(1) },
+		Host:       []string{"127.0.0.1"},
+		Ports:      portList,
+		ScanType:   ConnectScan,
+		Rate:       10, // one connection every 100ms
+		Retries:    1,
+		WarmUpTime: 1,
+		Timeout:    2 * time.Second,
+		Silent:     true,
+		Verify:     true,
+		OnReceive:  func(*result.HostResult) { received.Add(1) },
 	}
 	report := trackReport(t, options)
 	report.installFakeNmap(t, options)
@@ -3351,16 +3339,15 @@ func newTargetsRunner(t *testing.T, stream bool, ports string) *Runner {
 	t.Helper()
 
 	runner, err := NewRunner(&Options{
-		Host:              []string{"127.0.0.1"},
-		Ports:             ports,
-		ScanType:          ConnectScan,
-		Stream:            stream,
-		Rate:              10,
-		Retries:           1,
-		SkipHostDiscovery: true,
-		Timeout:           2 * time.Second,
-		Silent:            true,
-		OnReceive:         func(*result.HostResult) {},
+		Host:      []string{"127.0.0.1"},
+		Ports:     ports,
+		ScanType:  ConnectScan,
+		Stream:    stream,
+		Rate:      10,
+		Retries:   1,
+		Timeout:   2 * time.Second,
+		Silent:    true,
+		OnReceive: func(*result.HostResult) {},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -3567,12 +3554,11 @@ func TestStreamCancelNoTargetsFileRaceOrLeak(t *testing.T) {
 			ScanType: ConnectScan,
 			Stream:   true,
 			// slow enough for the targets to be still loading when cancelled
-			Rate:              5,
-			Retries:           1,
-			SkipHostDiscovery: true,
-			Timeout:           2 * time.Second,
-			Silent:            true,
-			OnReceive:         func(*result.HostResult) {},
+			Rate:      5,
+			Retries:   1,
+			Timeout:   2 * time.Second,
+			Silent:    true,
+			OnReceive: func(*result.HostResult) {},
 		}
 		if i%3 == 2 {
 			options.Threads = 1 // targets in order, the open ports are the first ones
@@ -3686,17 +3672,16 @@ func TestStreamCancelLoadErrorReturnedWithoutTruncatingOutput(t *testing.T) {
 				tmpDir := isolateTempDir(t)
 				counter, portList := newConnCounter(t, 1)
 				options := &Options{
-					Ports:             portList,
-					ScanType:          ConnectScan,
-					Stream:            true,
-					Passive:           passive,
-					Rate:              10,
-					Retries:           1,
-					SkipHostDiscovery: true,
-					Timeout:           2 * time.Second,
-					Silent:            true,
-					Verify:            true,
-					OnReceive:         func(*result.HostResult) {},
+					Ports:     portList,
+					ScanType:  ConnectScan,
+					Stream:    true,
+					Passive:   passive,
+					Rate:      10,
+					Retries:   1,
+					Timeout:   2 * time.Second,
+					Silent:    true,
+					Verify:    true,
+					OnReceive: func(*result.HostResult) {},
 				}
 				report := trackReport(t, options)
 				report.installFakeNmap(t, options)
@@ -3878,13 +3863,15 @@ func TestStreamCancelLoadRetryNoPanic(t *testing.T) {
 
 			// nobody is receiving the targets, if they are sent it has to be cancelled
 			select {
-			case <-done:
+			case err := <-done:
+				require.NoError(t, err)
 				return
 			case <-time.After(200 * time.Millisecond):
 				cancel()
 			}
 			select {
-			case <-done:
+			case err := <-done:
+				require.NoError(t, err)
 			case <-time.After(5 * time.Second):
 				require.FailNow(t, "still blocked 5s after the cancellation")
 			}

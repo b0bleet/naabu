@@ -287,15 +287,14 @@ func TestSignalShutdownBoundedTimeout(t *testing.T) {
 		output := filepath.Join(t.TempDir(), "output.txt")
 
 		options := &runner.Options{
-			Host:              []string{"127.0.0.1"},
-			Ports:             strings.Join(listenLoopback(t, 3), ","),
-			ScanType:          runner.ConnectScan,
-			Rate:              10, // one connection every 100ms
-			Retries:           1,
-			SkipHostDiscovery: true,
-			Timeout:           2 * time.Second,
-			Silent:            true,
-			Output:            output,
+			Host:     []string{"127.0.0.1"},
+			Ports:    strings.Join(listenLoopback(t, 3), ","),
+			ScanType: runner.ConnectScan,
+			Rate:     10, // one connection every 100ms
+			Retries:  1,
+			Timeout:  2 * time.Second,
+			Silent:   true,
+			Output:   output,
 			// as if it was already resumed from the second port
 			ResumeCfg: &runner.ResumeCfg{Seed: 42, Index: 1},
 			OnResult:  func(*result.HostResult) { results.Add(1) },
@@ -444,16 +443,15 @@ func TestSignalShutdownCancelRunsBeforeBlockingLogger(t *testing.T) {
 // resumed from the second one, that is interrupted as soon as it finds the first port.
 func newInterruptedOptions(sigCh chan<- os.Signal, output string, ports []string) *runner.Options {
 	return &runner.Options{
-		Host:              []string{"127.0.0.1"},
-		Ports:             strings.Join(ports, ","),
-		ScanType:          runner.ConnectScan,
-		Rate:              10, // one connection every 100ms
-		Retries:           1,
-		SkipHostDiscovery: true,
-		Timeout:           2 * time.Second,
-		Silent:            true,
-		Output:            output,
-		ResumeCfg:         &runner.ResumeCfg{Seed: 42, Index: 1},
+		Host:      []string{"127.0.0.1"},
+		Ports:     strings.Join(ports, ","),
+		ScanType:  runner.ConnectScan,
+		Rate:      10, // one connection every 100ms
+		Retries:   1,
+		Timeout:   2 * time.Second,
+		Silent:    true,
+		Output:    output,
+		ResumeCfg: &runner.ResumeCfg{Seed: 42, Index: 1},
 		OnReceive: func(*result.HostResult) {
 			select {
 			case sigCh <- os.Interrupt:
@@ -802,7 +800,6 @@ func setProxiedScan(t *testing.T, options *runner.Options, hosts int) (expected 
 	options.Proxy = listenSOCKS5(t)
 	options.Rate = 1000
 	options.Retries = 1
-	options.SkipHostDiscovery = true
 	options.Timeout = 2 * time.Second
 	options.Silent = true
 	options.ResumeCfg = &runner.ResumeCfg{Seed: 42}
@@ -1325,17 +1322,16 @@ func TestSignalShutdownRealRunnerNoCorruptedOutput(t *testing.T) {
 	output := filepath.Join(t.TempDir(), "output.txt")
 
 	options := &runner.Options{
-		Host:              []string{"127.0.0.1"},
-		Ports:             strings.Join(listenLoopback(t, listeners), ","),
-		ScanType:          runner.ConnectScan,
-		Rate:              10, // one connection every 100ms
-		Retries:           1,
-		SkipHostDiscovery: true,
-		Timeout:           2 * time.Second,
-		Silent:            true,
-		Output:            output,
-		OnResult:          func(*result.HostResult) { results.Add(1) },
-		OnClose:           func() { closed.Add(1) },
+		Host:     []string{"127.0.0.1"},
+		Ports:    strings.Join(listenLoopback(t, listeners), ","),
+		ScanType: runner.ConnectScan,
+		Rate:     10, // one connection every 100ms
+		Retries:  1,
+		Timeout:  2 * time.Second,
+		Silent:   true,
+		Output:   output,
+		OnResult: func(*result.HostResult) { results.Add(1) },
+		OnClose:  func() { closed.Add(1) },
 		OnReceive: func(hostResult *result.HostResult) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -1440,20 +1436,19 @@ func TestSignalShutdownVerifyInterruptResumeNoDroppedPorts(t *testing.T) {
 			})
 			newOptions := func(rate int, resumeCfg *runner.ResumeCfg) *runner.Options {
 				return &runner.Options{
-					Host:              []string{"127.0.0.1"},
-					Ports:             strings.Join(ports, ","),
-					ScanType:          runner.ConnectScan,
-					Rate:              rate,
-					Retries:           1,
-					WarmUpTime:        1,
-					SkipHostDiscovery: true,
-					Timeout:           2 * time.Second,
-					Silent:            true,
-					Verify:            true,
-					ResumeCfg:         resumeCfg,
-					Output:            output,
-					OnResult:          func(*result.HostResult) { results.Add(1) },
-					OnReceive:         func(*result.HostResult) {},
+					Host:       []string{"127.0.0.1"},
+					Ports:      strings.Join(ports, ","),
+					ScanType:   runner.ConnectScan,
+					Rate:       rate,
+					Retries:    1,
+					WarmUpTime: 1,
+					Timeout:    2 * time.Second,
+					Silent:     true,
+					Verify:     true,
+					ResumeCfg:  resumeCfg,
+					Output:     output,
+					OnResult:   func(*result.HostResult) { results.Add(1) },
+					OnReceive:  func(*result.HostResult) {},
 				}
 			}
 
