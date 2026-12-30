@@ -84,12 +84,8 @@ func copyPlatformBlockingInput(ctx context.Context, dst io.Writer, src io.Reader
 		return false, nil
 	}
 
-	if pollMissesHangup {
-		// the end of the input would never be reached
-		fifo := true
-		if err := conn.Control(func(fd uintptr) { fifo, _ = isFIFO(int(fd)) }); err != nil || fifo {
-			return false, nil
-		}
+	if shouldSkipPoll(conn) {
+		return false, nil
 	}
 
 	err = copyInput(ctx, dst, pollReader{ctx: ctx, src: file, conn: conn, timeout: idleTimeout})

@@ -73,6 +73,10 @@ func (r windowsPipeReader) Read(p []byte) (int, error) {
 	if err := r.waitForData(); err != nil {
 		return 0, err
 	}
+	// the data might have been written after the cancellation, hence meant for somebody else
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
 	return r.src.Read(p)
 }
 
