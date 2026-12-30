@@ -127,41 +127,43 @@ func (r *Result) JSON(excludedFields []string) ([]byte, error) {
 	return json.Marshal(filteredMap)
 }
 
-var (
-	NumberOfCsvFieldsErr = errors.New("exported fields don't match csv tags")
-	headers              = []string{}
-)
+var NumberOfCsvFieldsErr = errors.New("exported fields don't match csv tags")
 
-func (r *Result) CSVHeaders(excludedFields []string) ([]string, error) {
-	ty := reflect.TypeOf(*r)
+// csvColumns returns the fields of Result, in order, that are part of the csv output. They
+// can be excluded by their csv tag or, as it's possible with json, by their own name.
+func csvColumns(excludedFields []string) []reflect.StructField {
+	excluded := func(name string) bool {
+		return slices.ContainsFunc(excludedFields, func(field string) bool { return strings.EqualFold(field, name) })
+	}
+
+	var columns []reflect.StructField
+	ty := reflect.TypeOf(Result{})
 	for i := 0; i < ty.NumField(); i++ {
 		field := ty.Field(i)
 		csvTag := field.Tag.Get("csv")
-		if !slices.Contains(headers, csvTag) && !slices.Contains(excludedFields, csvTag) {
-			headers = append(headers, csvTag)
+		if csvTag == "" || excluded(csvTag) || excluded(field.Name) {
+			continue
 		}
+		columns = append(columns, field)
+	}
+	return columns
+}
+
+// CSVHeaders returns the names of the columns, in the same order as CSVFields
+func (r *Result) CSVHeaders(excludedFields []string) ([]string, error) {
+	var headers []string
+	for _, column := range csvColumns(excludedFields) {
+		headers = append(headers, column.Tag.Get("csv"))
 	}
 	return headers, nil
 }
 
+// CSVFields returns the values of the columns, in the same order as CSVHeaders
 func (r *Result) CSVFields(excludedFields []string) ([]string, error) {
-	data := *r
-	if len(excludedFields) > 0 {
-		if filteredData, err := structs.FilterStruct(data, nil, excludedFields); err == nil {
-			data = filteredData
-		}
-	}
-
 	var fields []string
-	vl := reflect.ValueOf(data)
-	ty := reflect.TypeOf(data)
-	for i := 0; i < vl.NumField(); i++ {
-		field := vl.Field(i)
-		csvTag := ty.Field(i).Tag.Get("csv")
-		fieldValue := field.Interface()
-		if slices.Contains(headers, csvTag) {
-			fields = append(fields, fmt.Sprint(fieldValue))
-		}
+	vl := reflect.ValueOf(*r)
+	for _, column := range csvColumns(excludedFields) {
+		fields = append(fields, fmt.Sprint(vl.FieldByIndex(column.Index).Interface()))
 	}
 	return fields, nil
 }
@@ -272,7 +274,7 @@ func WriteCsvOutputWithMac(host, ip, macAddress string, ports []*port.Port, outp
 		writeCSVRow(data, encoder, excludedFields)
 	}
 	encoder.Flush()
-	return nil
+	return encoder.Error()
 }
 
 func writeCSVHeaders(data *Result, writer *csv.Writer, excludedFields []string) {

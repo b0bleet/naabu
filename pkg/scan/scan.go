@@ -94,6 +94,10 @@ type Scanner struct {
 	stream               bool
 	ListenHandler        *ListenHandler
 	OnReceive            result.ResultFn
+
+	workersMu     sync.Mutex // guards the fields below
+	workersCancel context.CancelFunc
+	workersWg     sync.WaitGroup
 }
 
 // PkgSend is a TCP package
@@ -194,17 +198,55 @@ acquire:
 
 // Close the scanner and terminate all workers
 func (s *Scanner) Close() error {
-	s.ListenHandler.Busy = false
-	s.ListenHandler = nil
+	// they use the handler until they return
+	s.StopWorkers()
+
+	if s.ListenHandler != nil {
+		s.ListenHandler.Busy = false
+		s.ListenHandler = nil
+	}
 
 	return nil
 }
 
-// StartWorkers of the scanner
+// StartWorkers of the scanner, replacing the ones already running, if any. They
+// run until ctx is done or StopWorkers is called.
 func (s *Scanner) StartWorkers(ctx context.Context) {
-	go s.ICMPResultWorker(ctx)
-	go s.TCPResultWorker(ctx)
-	go s.UDPResultWorker(ctx)
+	s.workersMu.Lock()
+	defer s.workersMu.Unlock()
+
+	// nobody else could stop them once their cancel function is replaced
+	if s.workersCancel != nil {
+		s.workersCancel()
+	}
+
+	workerCtx, cancel := context.WithCancel(ctx)
+	s.workersCancel = cancel
+
+	workers := []func(context.Context){s.ICMPResultWorker, s.TCPResultWorker, s.UDPResultWorker}
+	s.workersWg.Add(len(workers))
+	for _, worker := range workers {
+		go func() {
+			defer s.workersWg.Done()
+			worker(workerCtx)
+		}()
+	}
+}
+
+// StopWorkers terminates the workers and waits for them to return: the scanner is
+// not being used by any of them afterwards. It does nothing if there are none.
+//
+// It must not be called by OnReceive, which is executed by the workers.
+func (s *Scanner) StopWorkers() {
+	// held while waiting too, workers can't be started in the meantime
+	s.workersMu.Lock()
+	defer s.workersMu.Unlock()
+
+	if s.workersCancel != nil {
+		s.workersCancel()
+		s.workersCancel = nil
+	}
+	s.workersWg.Wait()
 }
 
 // EnqueueICMP outgoing ICMP packets
@@ -390,22 +432,29 @@ func GetInterfaceFromIP(ip net.IP) (*net.Interface, error) {
 
 // ConnectPort a single host and port
 func (s *Scanner) ConnectPort(host, payload string, p *port.Port, timeout time.Duration) (bool, error) {
+	return s.ConnectPortContext(context.Background(), host, payload, p, timeout)
+}
+
+// ConnectPortContext is like ConnectPort, but it gives up connecting as soon as ctx is
+// done, returning the reason. Once connected, it only takes timeout into account.
+func (s *Scanner) ConnectPortContext(ctx context.Context, host, payload string, p *port.Port, timeout time.Duration) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
 	hostport := net.JoinHostPort(host, fmt.Sprint(p.Port))
 	var (
 		err  error
 		conn net.Conn
 	)
 	if s.proxyDialer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), limits.TimeoutWithProxy(timeout))
-		defer cancel()
 		proxyDialer, ok := s.proxyDialer.(proxy.ContextDialer)
 		if !ok {
 			return false, errors.New("invalid proxy dialer")
 		}
-		conn, err = proxyDialer.DialContext(ctx, p.Protocol.String(), hostport)
-		if err != nil {
-			return false, err
-		}
+		dialCtx, cancel := context.WithTimeout(ctx, limits.TimeoutWithProxy(timeout))
+		defer cancel()
+		conn, err = proxyDialer.DialContext(dialCtx, p.Protocol.String(), hostport)
 	} else {
 		netDialer := net.Dialer{
 			Timeout: timeout,
@@ -415,14 +464,23 @@ func (s *Scanner) ConnectPort(host, payload string, p *port.Port, timeout time.D
 		} else if s.ListenHandler.SourceIP6 != nil {
 			netDialer.LocalAddr = &net.TCPAddr{IP: s.ListenHandler.SourceIP6}
 		}
-		conn, err = netDialer.Dial(p.Protocol.String(), hostport)
+		conn, err = netDialer.DialContext(ctx, p.Protocol.String(), hostport)
 	}
 	if err != nil {
+		// a dialer that was interrupted might just report that it timed out
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
 		return false, err
 	}
 	defer func() {
 		_ = conn.Close()
 	}()
+
+	// it might have been cancelled right after connecting
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 
 	// udp needs data probe
 	switch p.Protocol {

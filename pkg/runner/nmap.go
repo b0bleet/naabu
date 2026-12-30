@@ -13,15 +13,43 @@ import (
 )
 
 func (r *Runner) handleNmap() error {
+	return r.handleNmapContext(context.Background())
+}
+
+// handleNmapContext runs nmap, if requested, on the ports found and integrates its
+// results. If ctx is done nmap is killed and its results are discarded: nil is
+// returned in that case, it's up to the caller to check ctx.
+func (r *Runner) handleNmapContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	// Only run nmap if custom CLI arguments are provided
 	if r.options.NmapCLI == "" {
 		return nil
 	}
 
+	// build a list of all targets. That takes a while if their mac addresses have to be looked
+	// up: it can be interrupted, as nothing is locked nor blocked if nobody receives the rest.
 	var ipsPorts []*result.HostResult
-	// build a list of all targets
-	for hostResult := range r.scanner.ScanResults.GetIPsPorts() {
-		ipsPorts = append(ipsPorts, hostResult)
+	hostResults := r.scanner.ScanResults.GetIPsPorts()
+	for collecting := true; collecting; {
+		// select picks randomly when both are ready
+		if ctx.Err() != nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case hostResult, ok := <-hostResults:
+			if ok {
+				ipsPorts = append(ipsPorts, hostResult)
+			}
+			collecting = ok
+		}
 	}
 
 	if len(ipsPorts) == 0 {
@@ -48,6 +76,10 @@ func (r *Runner) handleNmap() error {
 	}
 
 	for rangeIndex, rang := range ranges {
+		if ctx.Err() != nil {
+			return nil
+		}
+
 		if len(rang) == 0 {
 			continue
 		}
@@ -120,7 +152,7 @@ func (r *Runner) handleNmap() error {
 		gologger.Info().Msgf("Using custom nmap arguments: %s", strings.Join(filteredArgs, " "))
 
 		// Create nmap scanner
-		scanner, err := nmap.NewScanner(context.TODO(), scannerOptions...)
+		scanner, err := nmap.NewScanner(ctx, scannerOptions...)
 		if err != nil {
 			gologger.Error().Msgf("Could not create nmap scanner: %s", err)
 			continue
@@ -132,6 +164,10 @@ func (r *Runner) handleNmap() error {
 
 		// Run the scan
 		result, warnings, err := scanner.Run()
+		// it was killed, or its results came too late
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err != nil {
 			gologger.Error().Msgf("Could not run nmap scan: %s", err)
 			continue
@@ -226,17 +262,19 @@ func (r *Runner) integrateNmapResults(nmapResult *nmap.Run) {
 func (r *Runner) updatePortWithServiceInfo(ip string, enhancedPort *port.Port) {
 	// Check if the port already exists in scan results
 	if r.scanner.ScanResults.IPHasPort(ip, enhancedPort) {
-		// Get all ports for this IP and update the matching one
+		// Get all ports for this IP and update the matching one. All the hosts are
+		// received, the iteration would go on in background otherwise.
 		for hostResult := range r.scanner.ScanResults.GetIPsPorts() {
-			if hostResult.IP == ip {
-				for _, existingPort := range hostResult.Ports {
-					if existingPort.Port == enhancedPort.Port && existingPort.Protocol == enhancedPort.Protocol {
-						// Update the existing port with service information
-						if enhancedPort.Service != nil {
-							existingPort.Service = enhancedPort.Service
-						}
-						return
+			if hostResult.IP != ip {
+				continue
+			}
+			for _, existingPort := range hostResult.Ports {
+				if existingPort.Port == enhancedPort.Port && existingPort.Protocol == enhancedPort.Protocol {
+					// Update the existing port with service information
+					if enhancedPort.Service != nil {
+						existingPort.Service = enhancedPort.Service
 					}
+					break
 				}
 			}
 		}

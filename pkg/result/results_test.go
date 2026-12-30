@@ -2,6 +2,7 @@ package result
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -124,6 +125,77 @@ func TestGetIPsPortsNoDeadlockWithConcurrentAddPort(t *testing.T) {
 		}
 		require.Len(t, seen, hosts, "all the hosts must be returned")
 	}
+}
+
+// TestGetIPsPortsEarlyReturnNoDeadlock checks that the results are not left locked
+// by who stops iterating them before the last host.
+func TestGetIPsPortsEarlyReturnNoDeadlock(t *testing.T) {
+	const hosts = 10
+
+	// not private, their mac address would be looked up otherwise
+	hostIP := func(i int) string { return fmt.Sprintf("198.51.100.%d", i) }
+	knownPort := &port.Port{Port: 80, Protocol: protocol.TCP}
+	newPort := &port.Port{Port: 443, Protocol: protocol.TCP}
+
+	newHosts := func() *Result {
+		res := NewResult()
+		for i := 0; i < hosts; i++ {
+			res.AddPort(hostIP(i), knownPort)
+		}
+		return res
+	}
+	// requireUsable requires that the results can still be both changed and iterated
+	requireUsable := func(t *testing.T, res *Result) {
+		t.Helper()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			res.AddPort(hostIP(0), newPort)
+			res.UpdateHostOS(hostIP(0), &OSFingerprint{Target: hostIP(0)})
+			res.AddPort(hostIP(hosts), newPort)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "deadlock: the results are still locked by an iteration that was interrupted")
+		}
+
+		assert.True(t, res.IPHasPort(hostIP(0), newPort), "the port was not added to a known host")
+		assert.True(t, res.IPHasPort(hostIP(hosts), newPort), "the port was not added to a new host")
+		assert.Equal(t, hosts+1, res.Len())
+	}
+
+	t.Run("interrupted iteration", func(t *testing.T) {
+		res := newHosts()
+
+		var seen []string
+		for hostResult := range res.GetIPsPorts() {
+			seen = append(seen, hostResult.IP)
+			if len(seen) == 1 {
+				break
+			}
+		}
+		require.Len(t, seen, 1)
+
+		requireUsable(t, res)
+	})
+
+	// it's only interested in one host, which is unlikely to always be the last one
+	t.Run("UpdateHostOS", func(t *testing.T) {
+		const calls = 50
+
+		res := newHosts()
+		before := runtime.NumGoroutine()
+		for i := 0; i < calls; i++ {
+			res.UpdateHostOS(hostIP(i%hosts), &OSFingerprint{Target: hostIP(i % hosts)})
+		}
+
+		requireUsable(t, res)
+		// some slack for the goroutines of the runtime
+		assert.Eventually(t, func() bool { return runtime.NumGoroutine() < before+calls/2 },
+			5*time.Second, 10*time.Millisecond, "the iterations are left running in background")
+	})
 }
 
 // TestResultReplaceConcurrent checks that the results can be replaced while they
