@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -498,7 +499,7 @@ func TestSignalShutdownBlockedLoggerWithResults(t *testing.T) {
 		// in place of the process that exits, everybody has to be done with the logger, the
 		// runner and the files before they are restored, closed and removed
 		require.Eventually(t, func() bool {
-			// without its temporary file, the output one can't be written anymore
+			// either way, nobody is going to write to the output file anymore
 			attempted := naabuRunner.ResultsReported() || strings.Contains(logs.String(), "Could not write file")
 			return len(log.all()) == 2 && results.Load() == 1 && attempted &&
 				strings.Contains(logs.String(), "Received signal") &&
@@ -553,14 +554,16 @@ func TestSignalShutdownFailedOutputDiscardsProgress(t *testing.T) {
 	assert.Zero(t, readResumeFile(t, resumeFile), "the ports not written would be skipped by -resume")
 }
 
-// TestSignalShutdownForcedExitRemovesOutputTempFile checks that the results that are not
-// complete are not left behind if reporting them takes too long.
-func TestSignalShutdownForcedExitRemovesOutputTempFile(t *testing.T) {
+// TestSignalShutdownForcedExitLeavesNoOutputTempFile checks that the results that are not
+// complete are not left behind if reporting them takes too long: there is nothing to remove,
+// as they were never written to a file.
+func TestSignalShutdownForcedExitLeavesNoOutputTempFile(t *testing.T) {
 	const sentinel = "sentinel\n"
 
 	for name, existing := range map[string]bool{"new file": false, "existing file": true} {
 		t.Run(name, func(t *testing.T) {
 			var log eventLog
+			tmpDir := isolateTempDir(t)
 			resumeFile := isolateResumeFile(t)
 			outputDir := t.TempDir()
 			output := filepath.Join(outputDir, "output.txt")
@@ -585,7 +588,9 @@ func TestSignalShutdownForcedExitRemovesOutputTempFile(t *testing.T) {
 				enumeration <- err
 				return err
 			}, func(stopped bool) {
-				assert.Len(t, outputTempFiles(t, outputDir), 1, "the results were meant to be written")
+				for _, dir := range []string{outputDir, tmpDir} {
+					assert.Empty(t, outputTempFiles(t, dir), "the results are in a temporary file")
+				}
 				// as main does
 				interruptCleanup(stopped, options, naabuRunner)
 				log.onInterrupt(stopped)
@@ -594,7 +599,9 @@ func TestSignalShutdownForcedExitRemovesOutputTempFile(t *testing.T) {
 			assert.NoError(t, runErr)
 			assert.True(t, interrupted)
 			assert.Equal(t, []string{"onInterrupt stopped=false", "exit 1"}, log.all())
-			assert.Empty(t, outputTempFiles(t, outputDir), "a temporary file would be left behind by the forced exit")
+			for _, dir := range []string{outputDir, tmpDir} {
+				assert.Empty(t, outputTempFiles(t, dir), "a temporary file would be left behind by the forced exit")
+			}
 			if existing {
 				content, err := os.ReadFile(output)
 				assert.NoError(t, err)
@@ -612,6 +619,174 @@ func TestSignalShutdownForcedExitRemovesOutputTempFile(t *testing.T) {
 				require.FailNow(t, "the scan did not return within 30s")
 			}
 			require.NoError(t, naabuRunner.Close())
+		})
+	}
+}
+
+// TestSignalShutdownLoggerBlockedWhileReporting is like the one with the logger that is
+// already blocked, but that only happens once the results are being shown: the signal was
+// logged, there is no way to tell in advance. Neither the process must wait forever, nor the
+// results that were not shown must be skipped once the scan is resumed.
+func TestSignalShutdownLoggerBlockedWhileReporting(t *testing.T) {
+	const (
+		sentinel = "sentinel\n"
+		limit    = 200 * time.Millisecond
+	)
+
+	for name, existing := range map[string]bool{"new file": false, "existing file": true} {
+		t.Run(name, func(t *testing.T) {
+			var (
+				log            eventLog
+				block, reached atomic.Bool
+				results        atomic.Int64
+			)
+			tmpDir := isolateTempDir(t)
+			resumeFile := isolateResumeFile(t)
+			outputDir := t.TempDir()
+			output := filepath.Join(outputDir, "output.txt")
+			if existing {
+				require.NoError(t, os.WriteFile(output, []byte(sentinel), 0o600))
+			}
+			sigCh := make(chan os.Signal, 1)
+			options := newInterruptedOptions(sigCh, output, listenLoopback(t, 5))
+			options.OnResult = func(*result.HostResult) { results.Add(1) }
+			naabuRunner, err := runner.NewRunner(options)
+			require.NoError(t, err)
+
+			cleanup := func(stopped bool) { interruptCleanup(stopped, options, naabuRunner) }
+			// checked at runtime for the other tests to not depend on it
+			if limited, ok := any(interruptCleanup).(func(bool, *runner.Options, *runner.Runner, ...time.Duration)); ok {
+				cleanup = func(stopped bool) { limited(stopped, options, naabuRunner, limit) }
+			}
+
+			releaseLogger := make(chan struct{})
+			unblockLogger := sync.OnceFunc(func() { close(releaseLogger) })
+			logs := recordLogs(t, func() {
+				if block.Load() {
+					reached.Store(true)
+					<-releaseLogger
+				}
+			})
+			defer func() {
+				unblockLogger()
+				// in place of the process that exits, everybody has to be done with the logger, the
+				// runner and the files before they are restored, closed and removed
+				require.Eventually(t, func() bool {
+					return len(log.all()) == 2 && results.Load() == 1 && naabuRunner.ResultsReported() &&
+						strings.Contains(logs.String(), "Creating resume file")
+				}, 10*time.Second, time.Millisecond, "something is still blocked: %s", logs)
+			}()
+
+			var took time.Duration
+			runErr, interrupted := runUntilReturn(t, sigCh, shutdownWaitTimeout, naabuRunner.RunEnumeration, func(stopped bool) {
+				assert.Contains(t, logs.String(), "Received signal", "the signal was meant to be logged")
+				assert.Zero(t, pendingLogs.Load(), "the logger was not meant to be blocked yet")
+				block.Store(true) // until the process exits
+
+				startedAt := time.Now()
+				returned := make(chan struct{})
+				go func() {
+					defer close(returned)
+					cleanup(stopped) // as main does
+				}()
+				select {
+				case <-returned:
+				case <-time.After(2 * shutdownWaitTimeout):
+					assert.Fail(t, "the blocked logger prevents the process from exiting")
+					unblockLogger()
+					<-returned
+				}
+				took = time.Since(startedAt)
+				log.onInterrupt(stopped)
+			}, log.exit)
+
+			assert.NoError(t, runErr)
+			assert.True(t, interrupted)
+			assert.Equal(t, []string{"onInterrupt stopped=true", "exit 1"}, log.all())
+			assert.True(t, reached.Load(), "the logger was meant to be blocked by the results")
+			assert.GreaterOrEqual(t, took, limit, "the results were not given enough time to be shown")
+			assert.Less(t, took, shutdownWaitTimeout, "the limit was not respected")
+
+			// the logger is still blocked, nothing else happened
+			assert.Zero(t, results.Load(), "the logger was meant to be blocked")
+			assert.False(t, naabuRunner.ResultsReported())
+			if existing {
+				content, err := os.ReadFile(output)
+				assert.NoError(t, err)
+				assert.Equal(t, sentinel, string(content), "the existing output file was changed")
+			} else {
+				assert.NoFileExists(t, output, "the output file is not complete")
+			}
+			assert.NotZero(t, currentProgress(options.ResumeCfg), "there was no progress to discard")
+			assert.Zero(t, readResumeFile(t, resumeFile), "the ports not reported would be skipped by -resume")
+			for _, dir := range []string{outputDir, tmpDir} {
+				assert.Empty(t, outputTempFiles(t, dir), "a temporary file would be left behind by the forced exit")
+			}
+			targetsFiles, err := filepath.Glob(filepath.Join(tmpDir, "stdin-input-*"))
+			require.NoError(t, err)
+			assert.Empty(t, targetsFiles, "a temporary file would be left behind by the forced exit")
+		})
+	}
+}
+
+// mainHelperEnv has the arguments for TestMainHelper, separated by spaces
+const mainHelperEnv = "NAABU_TEST_MAIN_ARGS"
+
+// TestMainHelper is not a test on its own, but the process executed by the ones that need
+// the whole program: it behaves as naabu does, with the arguments in mainHelperEnv.
+func TestMainHelper(t *testing.T) {
+	args := os.Getenv(mainHelperEnv)
+	if args == "" {
+		t.Skip("executed by other tests")
+	}
+	os.Args = append([]string{"naabu"}, strings.Fields(args)...)
+	main()
+	os.Exit(0) // the tests would print their own outcome
+}
+
+// TestOutputRedirectedStdout checks that a file the shell redirected the standard output to
+// is still the same after a scan with -o /dev/stdout: what the shell writes to it later
+// would be lost if it was replaced.
+func TestOutputRedirectedStdout(t *testing.T) {
+	if _, err := os.Stat("/dev/stdout"); err != nil {
+		t.Skipf("requires /dev/stdout: %s", err)
+	}
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skipf("requires a shell: %s", err)
+	}
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	port := listenLoopback(t, 1)[0]
+
+	// $0 is the program, $1 the file
+	for name, script := range map[string]string{
+		"truncated":         `{ "$0" -test.run='^TestMainHelper$'; echo AFTER-SCAN; } > "$1"`,
+		"appended":          `{ "$0" -test.run='^TestMainHelper$'; echo AFTER-SCAN; } >> "$1"`,
+		"truncated earlier": `{ echo BEFORE-SCAN; "$0" -test.run='^TestMainHelper$'; echo AFTER-SCAN; } > "$1"`,
+		"appended earlier":  `{ echo BEFORE-SCAN; "$0" -test.run='^TestMainHelper$'; echo AFTER-SCAN; } >> "$1"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel() // each one takes a while, waiting for late responses
+
+			dir := t.TempDir()
+			redirected := filepath.Join(dir, "redirected.txt")
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, shell, "-c", script, executable, redirected)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "HOME="+dir, "TMPDIR="+dir, mainHelperEnv+"="+strings.Join([]string{
+				"-host", "127.0.0.1", "-port", port, "-scan-type", runner.ConnectScan, "-warm-up-time", "1",
+				"-disable-update-check", "-no-stdin", "-silent", "-output", "/dev/stdout",
+			}, " "))
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", out)
+
+			content, err := os.ReadFile(redirected)
+			require.NoError(t, err)
+			assert.Contains(t, string(content), net.JoinHostPort("127.0.0.1", port)+"\n", "the results are lost")
+			assert.Contains(t, string(content), "AFTER-SCAN\n", "what followed the results is lost")
+			assert.Empty(t, outputTempFiles(t, dir), "a temporary file was left behind")
 		})
 	}
 }

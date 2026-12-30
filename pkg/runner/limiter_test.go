@@ -2193,14 +2193,13 @@ func assertOutput(t *testing.T, path string, expected []string) {
 	}
 }
 
-// assertStagedPrivately checks that the results that can't be next to the output file are
-// in the folder for temporary files, which is shared, without anybody else reading them.
-func assertStagedPrivately(t *testing.T, tmpDir string) {
+// assertNotStaged checks that there are no temporary files with the results in the given
+// folders: nobody would remove them if the process was forced to exit.
+func assertNotStaged(t *testing.T, dirs ...string) {
 	t.Helper()
 
-	files := outputTempFiles(t, tmpDir)
-	if assert.Len(t, files, 1, "the results are not in the folder for temporary files") {
-		assertPerm(t, files[0], 0o600)
+	for _, dir := range dirs {
+		assert.Empty(t, outputTempFiles(t, dir), "the results are in a temporary file")
 	}
 }
 
@@ -2283,9 +2282,9 @@ func assertOutputRefused(t *testing.T, output string) {
 	require.NoError(t, runner.Close())
 }
 
-// TestRunEnumerationCancelOutputFileSemantics checks that writing the results elsewhere
-// until they are complete can't be told apart, once it's done, from writing them directly
-// to the output file, no matter what it is.
+// TestRunEnumerationCancelOutputFileSemantics checks that nobody notices any change to the
+// output file until the results are complete, and that it's then written as the system would
+// do, no matter what it is.
 func TestRunEnumerationCancelOutputFileSemantics(t *testing.T) {
 	requireRoot := func(t *testing.T) {
 		t.Helper()
@@ -2296,7 +2295,7 @@ func TestRunEnumerationCancelOutputFileSemantics(t *testing.T) {
 	}
 
 	t.Run("new_file_permissions", func(t *testing.T) {
-		dir := t.TempDir()
+		tmpDir, dir := isolateTempDir(t), t.TempDir()
 		reference, err := os.Create(filepath.Join(dir, "reference.txt"))
 		require.NoError(t, err)
 		require.NoError(t, reference.Close())
@@ -2306,7 +2305,7 @@ func TestRunEnumerationCancelOutputFileSemantics(t *testing.T) {
 		output := filepath.Join(dir, "output.txt")
 		blocked := startBlockedReport(t, output)
 		assert.NoFileExists(t, output, "the output file was created before being complete")
-		assert.Len(t, outputTempFiles(t, dir), 1)
+		assertNotStaged(t, dir, tmpDir)
 		blocked.finish(t)
 
 		assertOutput(t, output, blocked.expected)
@@ -2315,15 +2314,13 @@ func TestRunEnumerationCancelOutputFileSemantics(t *testing.T) {
 	})
 
 	t.Run("existing_file_permissions", func(t *testing.T) {
-		dir := t.TempDir()
+		tmpDir, dir := isolateTempDir(t), t.TempDir()
 		output := filepath.Join(dir, "output.txt")
 		newOutputFile(t, output, 0o640)
 
 		blocked := startBlockedReport(t, output)
 		assertUntouched(t, output)
-		for _, file := range outputTempFiles(t, dir) {
-			assertPerm(t, file, 0o640) // not readable by more users in the meantime
-		}
+		assertNotStaged(t, dir, tmpDir)
 		blocked.finish(t)
 
 		assertOutput(t, output, blocked.expected)
@@ -2448,7 +2445,7 @@ func TestRunEnumerationCancelOutputFileSemantics(t *testing.T) {
 		blocked := startBlockedReport(t, output)
 		assertUntouched(t, output)
 		assertUntouched(t, link)
-		assertStagedPrivately(t, tmpDir)
+		assertNotStaged(t, dir, tmpDir)
 		blocked.finish(t)
 
 		after, err := os.Stat(output)
@@ -2558,12 +2555,8 @@ func TestRunEnumerationCancelOutputFileSemantics(t *testing.T) {
 		}
 	})
 
-	// if the process is forced to exit nobody else would remove the temporary file
+	// the process might be forced to exit at any time, there must be nothing to clean up
 	t.Run("forced_exit", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("requires to be able to remove files that are open")
-		}
-
 		tests := []struct {
 			name             string
 			existing, linked bool
@@ -2582,47 +2575,32 @@ func TestRunEnumerationCancelOutputFileSemantics(t *testing.T) {
 				if tt.linked {
 					require.NoError(t, os.Link(output, filepath.Join(dir, "link.txt")))
 				}
-				tempFiles := func() []string {
-					return append(outputTempFiles(t, dir), outputTempFiles(t, tmpDir)...)
-				}
+				before, err := os.ReadDir(dir)
+				require.NoError(t, err)
 
 				blocked := startBlockedReport(t, output)
-				assert.Len(t, tempFiles(), 1)
-				// checked at runtime for the other tests to not depend on it
-				cleaner, ok := any(blocked.runner).(interface{ CleanupOutputTempFile() error })
-				require.True(t, ok, "CleanupOutputTempFile is not implemented")
-
-				select {
-				case err := <-async(cleaner.CleanupOutputTempFile):
-					require.NoError(t, err)
-				case <-time.After(5 * time.Second):
-					require.FailNow(t, "blocked until the results are reported")
-				}
-				assert.Empty(t, tempFiles(), "the temporary file was not removed")
-				require.NoError(t, cleaner.CleanupOutputTempFile(), "it was already removed")
+				assertNotStaged(t, dir, tmpDir)
+				after, err := os.ReadDir(dir)
+				require.NoError(t, err)
+				assert.Len(t, after, len(before), "a file was created before the results were complete: %v", after)
 				if tt.existing {
 					assertUntouched(t, output)
-				}
-
-				// the process might take a while to exit, whatever happens in the meantime
-				// must not be mistaken for something else
-				blocked.finish(t)
-				switch {
-				case blocked.runner.ResultsReported():
-					assertOutput(t, output, blocked.expected)
-				case tt.existing:
-					assertUntouched(t, output)
-				default:
+				} else {
 					assert.NoFileExists(t, output)
 				}
-				assert.Empty(t, tempFiles(), "a temporary file was left behind")
+
+				// nor is there anything afterwards, if it's not
+				blocked.finish(t)
+				assert.True(t, blocked.runner.ResultsReported())
+				assertOutput(t, output, blocked.expected)
+				assertNotStaged(t, dir, tmpDir)
 			})
 		}
 	})
 
 	// the results can't be found by scanning again, not without waiting for them
 	t.Run("not_committed", func(t *testing.T) {
-		dir := t.TempDir()
+		tmpDir, dir := isolateTempDir(t), t.TempDir()
 		output := filepath.Join(dir, "output.txt")
 		blocked := startBlockedReport(t, output)
 		require.NoError(t, os.Mkdir(output, 0o755)) // it can't be replaced by a file
@@ -2630,12 +2608,156 @@ func TestRunEnumerationCancelOutputFileSemantics(t *testing.T) {
 		blocked.finish(t)
 
 		assert.False(t, blocked.runner.ResultsReported(), "the output file was not written")
-		files := outputTempFiles(t, dir)
-		if assert.Len(t, files, 1, "the results are lost") {
-			assertOutput(t, files[0], blocked.expected)
-			assert.Contains(t, console.logs(), files[0], "nobody knows where the results are")
+		assert.Contains(t, console.logs(), output, "the failure is not explained with the default verbosity")
+		assertNotStaged(t, dir, tmpDir)
+	})
+
+	// The folder that precedes ".." is the one the link refers to: it's up to the system to
+	// find it, a path can't be simplified without following its links.
+	t.Run("dangling_symlink_through_linked_folder", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("paths are simplified by the system")
+		}
+
+		for _, relative := range []bool{true, false} {
+			t.Run(fmt.Sprintf("relative_%t", relative), func(t *testing.T) {
+				root := t.TempDir()
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "real", "sub"), 0o755))
+				require.NoError(t, os.Symlink("real/sub", filepath.Join(root, "alias")))
+				link := filepath.Join(root, "real", "out")
+				require.NoError(t, os.Symlink("result", link))
+				output := "alias/../out" // which is real/out
+				if relative {
+					t.Chdir(root)
+				} else {
+					output = root + "/" + output
+				}
+
+				blocked := startBlockedReport(t, output)
+				target := filepath.Join(root, "real", "result")
+				assert.NoFileExists(t, target, "the output file was created before being complete")
+				blocked.finish(t)
+
+				assert.True(t, blocked.runner.ResultsReported())
+				assertOutput(t, target, blocked.expected)
+				assert.NoFileExists(t, filepath.Join(root, "result"), "the link was mistaken for one in another folder")
+				to, err := os.Readlink(link)
+				if assert.NoError(t, err, "the link was replaced") {
+					assert.Equal(t, "result", to)
+				}
+			})
 		}
 	})
+
+	// As with -o /dev/stdout, if the latter is redirected: whoever opened the file goes on
+	// writing to it, that would be lost if it was replaced by another one.
+	t.Run("descriptor_of_open_file", func(t *testing.T) {
+		if _, err := os.Stat("/proc/self/fd"); err != nil {
+			t.Skipf("requires procfs: %s", err)
+		}
+
+		for name, flag := range map[string]int{"truncated": os.O_TRUNC, "appended": os.O_APPEND} {
+			t.Run(name, func(t *testing.T) {
+				tmpDir, dir := isolateTempDir(t), t.TempDir()
+				path := filepath.Join(dir, "redirected.txt")
+				file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|flag, 0o600)
+				require.NoError(t, err)
+				defer func() { _ = file.Close() }()
+
+				blocked := startBlockedReport(t, fmt.Sprintf("/proc/self/fd/%d", file.Fd()))
+				assertNotStaged(t, dir, tmpDir)
+				blocked.finish(t)
+				assert.True(t, blocked.runner.ResultsReported())
+
+				opened, err := file.Stat()
+				require.NoError(t, err)
+				existing, err := os.Stat(path)
+				if assert.NoError(t, err, "the file was removed") {
+					assert.True(t, os.SameFile(opened, existing), "the file was replaced")
+				}
+				_, err = file.Seek(0, io.SeekEnd) // the results were not written through it
+				require.NoError(t, err)
+				_, err = file.WriteString("AFTER-SCAN\n")
+				require.NoError(t, err)
+				assertOutput(t, path, append(blocked.expected, "AFTER-SCAN"))
+			})
+		}
+	})
+}
+
+// TestRunEnumerationCancelOutputProtectedSymlinkSwap checks that the links that somebody
+// else put in a folder like /tmp are never followed, not even if they come and go while the
+// output file is being opened: whether to do so has to be decided by whoever opens it, see
+// protected_symlinks in proc_sys_fs(5).
+func TestRunEnumerationCancelOutputProtectedSymlinkSwap(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires the privileges to change the owner of a link")
+	}
+	if protected, err := os.ReadFile("/proc/sys/fs/protected_symlinks"); err != nil || strings.TrimSpace(string(protected)) != "1" {
+		t.Skip("requires fs.protected_symlinks")
+	}
+
+	const (
+		attempts = 5_000
+		limit    = 5 * time.Second // whichever comes first
+	)
+	root := t.TempDir()
+	private, shared := filepath.Join(root, "private"), filepath.Join(root, "shared")
+	require.NoError(t, os.Mkdir(private, 0o700))
+	require.NoError(t, os.Mkdir(shared, 0o755))
+	require.NoError(t, os.Chmod(shared, 0o777|os.ModeSticky))
+	output := filepath.Join(shared, "output.txt")
+
+	// linked to the output file rather than created there, where it would belong to root
+	// until its owner is changed
+	link := filepath.Join(root, "link")
+	require.NoError(t, os.Symlink(filepath.Join(private, "created.txt"), link))
+	require.NoError(t, os.Lchown(link, nobodyID, nobodyID))
+	require.NoError(t, os.Link(link, output))
+	_, err := os.Stat(output)
+	require.ErrorIs(t, err, fs.ErrPermission, "the link was meant to be protected")
+
+	runner, _ := newOutputRunner(t, &Options{Output: output}, []string{"127.0.0.1"})
+	recordConsole(t) // most of the attempts are meant to fail
+
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = os.Remove(output)
+				_ = os.Link(link, output)
+			}
+		}
+	}()
+
+	var refused, written, created int
+	for startedAt := time.Now(); refused+written < attempts && time.Since(startedAt) < limit; {
+		if err := runner.handleOutput(runner.scanner.ScanResults); err != nil {
+			refused++
+		} else {
+			written++
+		}
+		files, err := os.ReadDir(private)
+		if !assert.NoError(t, err) {
+			break
+		}
+		for _, file := range files {
+			created++
+			assert.NoError(t, os.Remove(filepath.Join(private, file.Name())))
+		}
+	}
+	close(stop)
+	<-stopped
+
+	assert.Zero(t, created, "the link of somebody else was followed (refused %d times, written %d)", refused, written)
+	// otherwise the link was not being swapped
+	assert.NotZero(t, refused, "the link was never there")
+	assert.NotZero(t, written, "the link was always there")
+	require.NoError(t, runner.Close())
 }
 
 // foreignOutputEnv is the output file that belongs to another user, if any, given to
@@ -2675,7 +2797,7 @@ func TestRunEnumerationCancelOutputUnprivileged(t *testing.T) {
 
 		blocked := startBlockedReport(t, output)
 		assertUntouched(t, output)
-		assertStagedPrivately(t, tmpDir)
+		assertNotStaged(t, dir, tmpDir)
 		blocked.finish(t)
 
 		assertOutput(t, output, blocked.expected)
@@ -2694,8 +2816,7 @@ func TestRunEnumerationCancelOutputUnprivileged(t *testing.T) {
 
 		blocked := startBlockedReport(t, output)
 		assertUntouched(t, output)
-		assertStagedPrivately(t, tmpDir)
-		assert.Empty(t, outputTempFiles(t, dir), "a temporary file that can't replace the output one was left behind")
+		assertNotStaged(t, dir, tmpDir)
 		blocked.finish(t)
 
 		assertOutput(t, output, blocked.expected)
