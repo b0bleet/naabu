@@ -32,10 +32,24 @@ func (r *Runner) handleNmapContext(ctx context.Context) error {
 		return nil
 	}
 
+	// build a list of all targets. That takes a while if their mac addresses have to be looked
+	// up: it can be interrupted, as nothing is locked nor blocked if nobody receives the rest.
 	var ipsPorts []*result.HostResult
-	// build a list of all targets
-	for hostResult := range r.scanner.ScanResults.GetIPsPorts() {
-		ipsPorts = append(ipsPorts, hostResult)
+	hostResults := r.scanner.ScanResults.GetIPsPorts()
+	for collecting := true; collecting; {
+		// select picks randomly when both are ready
+		if ctx.Err() != nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case hostResult, ok := <-hostResults:
+			if ok {
+				ipsPorts = append(ipsPorts, hostResult)
+			}
+			collecting = ok
+		}
 	}
 
 	if len(ipsPorts) == 0 {

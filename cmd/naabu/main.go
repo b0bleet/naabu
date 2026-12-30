@@ -115,7 +115,7 @@ func main() {
 	}
 
 	// Start enumeration
-	err, interrupted := runWithSignalHandler(ctx, interrupt, c, shutdownWaitTimeout, naabuRunner.RunEnumeration, onInterrupt, os.Exit)
+	err, interrupted := runWithSignalHandler(ctx, interrupt, c, shutdownWaitTimeout, naabuRunner.RunEnumeration, onInterrupt, os.Exit, naabuRunner.OutputProgress)
 	// Nobody handles the signals anymore, they must be able to interrupt what follows
 	signal.Stop(c)
 	if interrupted {
@@ -172,14 +172,40 @@ func runBounded(limit time.Duration, fn func()) bool {
 // value returned by progress stays the same for stallLimit: then fn is left running in
 // background. It returns whether it completed.
 func runUntilStalled(stallLimit time.Duration, progress func() int64, fn func()) bool {
-	lastProgress, lastActivity := progress(), time.Now()
-
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		fn()
 	}()
+	return waitUntilStalled(done, stallLimit, progress)
+}
 
+// waitUntilStalled waits for done to be closed for as long as it takes, unless the value
+// returned by progress stays the same for stallLimit. Without progress, which can be nil, it
+// waits for up to stallLimit overall. It returns whether done was closed.
+func waitUntilStalled(done <-chan struct{}, stallLimit time.Duration, progress func() int64) bool {
+	// select picks randomly when both are ready, it might have been closed at the same time
+	isDone := func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+
+	if progress == nil {
+		timer := time.NewTimer(stallLimit)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return true
+		case <-timer.C:
+			return isDone()
+		}
+	}
+
+	lastProgress, lastActivity := progress(), time.Now()
 	pollInterval := max(min(stallLimit/4, 50*time.Millisecond), time.Millisecond)
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
@@ -194,15 +220,8 @@ func runUntilStalled(stallLimit time.Duration, progress func() int64, fn func())
 			lastProgress, lastActivity = current, time.Now()
 			continue
 		}
-		if time.Since(lastActivity) < stallLimit {
-			continue
-		}
-		// select picks randomly when both are ready, it might have completed
-		select {
-		case <-done:
-			return true
-		default:
-			return false
+		if time.Since(lastActivity) >= stallLimit {
+			return isDone()
 		}
 	}
 }
@@ -292,6 +311,11 @@ func interruptCleanup(stopped bool, options *runner.Options, naabuRunner *runner
 // whether it did, followed by exit. It only returns that the enumeration was
 // interrupted if exit does, as in the tests.
 //
+// The enumeration might have been reporting its results already, which nobody else can do
+// and takes as long as needed. If progress is specified, the timeout starts over each time
+// the value it returns changes: it must stay the same unless the results are being reported,
+// or a scan that is stuck would never be given up.
+//
 // Closing sigCh means that no signals will be received, the enumeration goes on.
 //
 // The outcome is decided here, by a single goroutine, and ctx is only cancelled
@@ -305,6 +329,7 @@ func runWithSignalHandler(
 	run func(context.Context) error,
 	onInterrupt func(stopped bool),
 	exit func(int),
+	progress ...func() int64,
 ) (err error, interrupted bool) {
 	var runErr error // only read once enumDone is closed
 	enumDone := make(chan struct{})
@@ -338,20 +363,11 @@ func runWithSignalHandler(
 	// the process from exiting.
 	cancel()
 
-	stopped := false
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-enumDone:
-		stopped = true
-	case <-timer.C:
-		// it might have stopped at the same time
-		select {
-		case <-enumDone:
-			stopped = true
-		default:
-		}
+	var outputProgress func() int64
+	if len(progress) > 0 {
+		outputProgress = progress[0]
 	}
+	stopped := waitUntilStalled(enumDone, timeout, outputProgress)
 
 	logBounded(shutdownLogTimeout, func() {
 		// warnings are not shown by default
