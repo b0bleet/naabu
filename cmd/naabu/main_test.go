@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -725,6 +727,219 @@ func TestSignalShutdownLoggerBlockedWhileReporting(t *testing.T) {
 			targetsFiles, err := filepath.Glob(filepath.Join(tmpDir, "stdin-input-*"))
 			require.NoError(t, err)
 			assert.Empty(t, targetsFiles, "a temporary file would be left behind by the forced exit")
+		})
+	}
+}
+
+// listenSOCKS5 starts a SOCKS5 proxy on 127.0.0.1 until the end of the test and returns its
+// address. It pretends to connect to whatever it's asked to: any port of any host looks open,
+// without having to bind addresses such as 127.0.0.2, that are not available on every system.
+func listenSOCKS5(t *testing.T) string {
+	t.Helper()
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	serve := func(conn net.Conn) {
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+		// version, number of authentication methods, methods
+		header := make([]byte, 2)
+		if _, err := io.ReadFull(conn, header); err != nil {
+			return
+		}
+		if _, err := io.ReadFull(conn, make([]byte, header[1])); err != nil {
+			return
+		}
+		if _, err := conn.Write([]byte{5, 0}); err != nil { // no authentication
+			return
+		}
+		// version, connect, reserved, ipv4, address, port
+		if _, err := io.ReadFull(conn, make([]byte, 10)); err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}) // connected
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				serve(conn)
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		wg.Wait()
+	})
+	return listener.Addr().String()
+}
+
+// runInterruptedScan runs a real scan of the given number of hosts, from 127.0.0.1 on, that
+// is interrupted once it found an open port on each of them. It returns the runner, with the
+// results still to be reported, and the lines the output file has to contain.
+func runInterruptedScan(t *testing.T, options *runner.Options, hosts int) (*runner.Runner, []string) {
+	t.Helper()
+
+	var expected []string
+	for i := 1; i <= hosts; i++ {
+		ip := "127.0.0." + strconv.Itoa(i)
+		options.Host = append(options.Host, ip)
+		expected = append(expected, net.JoinHostPort(ip, "80"))
+	}
+	options.Ports = "80"
+	options.ScanType = runner.ConnectScan
+	options.Proxy = listenSOCKS5(t)
+	options.Rate = 1000
+	options.Retries = 1
+	options.SkipHostDiscovery = true
+	options.Timeout = 2 * time.Second
+	options.Silent = true
+	options.ResumeCfg = &runner.ResumeCfg{Seed: 42}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var found atomic.Int64
+	options.OnReceive = func(*result.HostResult) {
+		// the scan can't complete earlier, as it waits for this to return
+		if found.Add(1) == int64(hosts) {
+			cancel()
+		}
+	}
+
+	naabuRunner, err := runner.NewRunner(options)
+	require.NoError(t, err)
+	require.NoError(t, naabuRunner.RunEnumeration(ctx))
+	require.EqualValues(t, hosts, found.Load(), "each host must have an open port")
+	require.False(t, naabuRunner.ResultsReported(), "the results were reported by the interrupted scan")
+	return naabuRunner, expected
+}
+
+// TestSignalShutdownSlowProgressingReportingCompletes checks that the results are not given
+// up as long as they are being reported, no matter how long it takes for all of them: the
+// limit only applies to the time without any progress.
+func TestSignalShutdownSlowProgressingReportingCompletes(t *testing.T) {
+	const (
+		hosts     = 12
+		perHost   = 60 * time.Millisecond
+		showLimit = 250 * time.Millisecond // way shorter than what all the hosts need
+	)
+	var (
+		reported eventLog
+		closed   atomic.Int64
+	)
+	resumeFile := isolateResumeFile(t)
+	output := filepath.Join(t.TempDir(), "out.txt")
+	options := &runner.Options{
+		Output: output,
+		OnResult: func(hostResult *result.HostResult) {
+			time.Sleep(perHost)
+			reported.add(hostResult.IP)
+		},
+		OnClose: func() { closed.Add(1) },
+	}
+	naabuRunner, expected := runInterruptedScan(t, options, hosts)
+	checkpoint := currentProgress(options.ResumeCfg)
+	require.NotZero(t, checkpoint.Seed, "there is no progress to preserve")
+	require.NotZero(t, checkpoint.Index, "there is no progress to preserve")
+	defer func() {
+		// if it was given up, the output file must be written before its folder is removed
+		require.Eventually(t, naabuRunner.ResultsReported, 10*time.Second, time.Millisecond, "still reporting")
+	}()
+
+	startedAt := time.Now()
+	interruptCleanup(true, options, naabuRunner, showLimit) // as main does
+	took := time.Since(startedAt)
+
+	assert.True(t, naabuRunner.ResultsReported(), "the results were given up after %s, despite the progress", took)
+	assert.Greater(t, took, showLimit, "the results were meant to take longer than the limit")
+	content, err := os.ReadFile(output)
+	if assert.NoError(t, err, "the output file is lost") {
+		assert.ElementsMatch(t, expected, strings.Fields(string(content)), "each host must be written, once")
+	}
+	var ips []string
+	for _, line := range expected {
+		ips = append(ips, strings.TrimSuffix(line, ":80"))
+	}
+	assert.ElementsMatch(t, ips, reported.all(), "OnResult must be called once for each host")
+	assert.Equal(t, checkpoint, readResumeFile(t, resumeFile), "the scan can't be resumed from where it got to")
+	assert.EqualValues(t, 1, closed.Load(), "the runner must be closed, once")
+}
+
+// TestSignalShutdownStalledReportingLogsOutputFile checks that the results are given up once
+// there is no progress anymore, even if there was some earlier, and that who is waiting for
+// the output file is told that it was not written, whether or not the scan can be resumed.
+func TestSignalShutdownStalledReportingLogsOutputFile(t *testing.T) {
+	const (
+		sentinel  = "sentinel\n"
+		showLimit = 150 * time.Millisecond
+	)
+
+	for name, resumable := range map[string]bool{"with resume config": true, "without resume config": false} {
+		t.Run(name, func(t *testing.T) {
+			var results, closed atomic.Int64
+			resumeFile := isolateResumeFile(t)
+			output := filepath.Join(t.TempDir(), "out.txt")
+			require.NoError(t, os.WriteFile(output, []byte(sentinel), 0o600))
+			release := make(chan struct{})
+			options := &runner.Options{
+				Output: output,
+				OnResult: func(*result.HostResult) {
+					if results.Add(1) == 2 { // the first host is fine
+						<-release
+					}
+				},
+				OnClose: func() { closed.Add(1) },
+			}
+			naabuRunner, _ := runInterruptedScan(t, options, 3)
+			require.NotZero(t, currentProgress(options.ResumeCfg), "there was no progress to discard")
+			if !resumable {
+				options.ResumeCfg = nil // the runner always creates it, but doesn't need it anymore
+			}
+			logs := recordLogs(t, nil)
+			defer func() {
+				close(release)
+				// in place of the process that exits, the runner and the output file must not be
+				// used anymore before they are closed and removed
+				require.Eventually(t, naabuRunner.ResultsReported, 10*time.Second, time.Millisecond, "still reporting")
+				require.NoError(t, naabuRunner.Close())
+			}()
+
+			startedAt := time.Now()
+			interruptCleanup(true, options, naabuRunner, showLimit) // as main does
+			took := time.Since(startedAt)
+
+			assert.GreaterOrEqual(t, took, showLimit, "the results were not given enough time to be reported")
+			assert.Less(t, took, 2*time.Second, "the blocked callback delayed the exit")
+			assert.EqualValues(t, 2, results.Load(), "the callback was meant to be blocked by the second host")
+			assert.False(t, naabuRunner.ResultsReported())
+			assert.Zero(t, closed.Load(), "the runner was closed while it's still being used")
+			content, err := os.ReadFile(output)
+			assert.NoError(t, err)
+			assert.Equal(t, sentinel, string(content), "the existing output file was changed")
+
+			logs.mu.Lock()
+			messages := append([]string(nil), logs.messages...)
+			logs.mu.Unlock()
+			assert.True(t, slices.ContainsFunc(messages, func(message string) bool {
+				return strings.Contains(message, "ERR") && strings.Contains(message, output)
+			}), "no error tells that %s was not written: %q", output, messages)
+
+			if resumable {
+				assert.Zero(t, readResumeFile(t, resumeFile), "the ports not reported would be skipped by -resume")
+			} else {
+				assert.NoFileExists(t, resumeFile, "there was no progress to save")
+			}
 		})
 	}
 }
