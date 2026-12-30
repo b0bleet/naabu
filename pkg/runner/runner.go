@@ -37,7 +37,6 @@ import (
 	"github.com/projectdiscovery/naabu/v2/pkg/scan"
 	"github.com/projectdiscovery/naabu/v2/pkg/utils/limits"
 	"github.com/projectdiscovery/networkpolicy"
-	"github.com/projectdiscovery/ratelimit"
 	"github.com/projectdiscovery/retryablehttp-go"
 	"github.com/projectdiscovery/uncover/sources/agent/shodanidb"
 	fileutil "github.com/projectdiscovery/utils/file"
@@ -58,7 +57,7 @@ type Runner struct {
 	options        *Options
 	targetsFile    string
 	scanner        *scan.Scanner
-	limiter        *ratelimit.Limiter
+	limiter        rateLimiter
 	wgscan         sizedwaitgroup.SizedWaitGroup
 	dnsclient      *dnsx.DNSX
 	dnsclientProxy *dnsx.DNSX
@@ -560,6 +559,10 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 	if r.options.Proxy != "" {
 		r.options.Rate = limits.RateLimitWithProxy(r.options.Rate)
 	}
+	// A rate that is not positive would lift the limit on concurrent probes.
+	if r.options.Rate <= 0 {
+		r.options.Rate = 1
+	}
 
 	shouldDiscoverHosts := r.options.shouldDiscoverHosts()
 	shouldUseRawPackets := r.options.shouldUseRawPackets()
@@ -580,7 +583,7 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		}
 	}
 	r.wgscan = sizedwaitgroup.New(scanConcurrency)
-	r.limiter = ratelimit.New(context.Background(), uint(r.options.Rate), time.Second)
+	r.limiter = newSmoothLimiter(ctx, r.options.Rate)
 
 	if shouldDiscoverHosts && shouldUseRawPackets {
 		// perform host discovery
@@ -593,18 +596,24 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 		}
 
 		discoverCidr := func(cidr *net.IPNet) {
-			ipStream, _ := mapcidr.IPAddressesAsStream(cidr.String())
-			for ip := range ipStream {
+			_, _ = eachCIDRAddress(ctx, cidr.String(), func(ip string) bool {
 				if !r.isExcluded(ip) {
-					r.handleHostDiscovery(ip)
+					r.handleHostDiscovery(ctx, ip)
 				}
-			}
+				return ctx.Err() == nil
+			})
 		}
 
 		for _, target4 := range targetsV4 {
+			if ctx.Err() != nil {
+				break
+			}
 			discoverCidr(target4)
 		}
 		for _, target6 := range targetsv6 {
+			if ctx.Err() != nil {
+				break
+			}
 			discoverCidr(target6)
 		}
 
@@ -731,7 +740,9 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 						gologger.Warning().Msgf("Couldn't create http request for %s: %s\n", ip, err)
 						return
 					}
-					r.limiter.Take()
+					if !r.takeLimiter(ctx) {
+						return
+					}
 					response, err := httpClient.Do(request)
 					if err != nil {
 						gologger.Warning().Msgf("Couldn't retrieve http response for %s: %s\n", ip, err)
@@ -1259,24 +1270,31 @@ func (r *Runner) PickPort(index int) *port.Port {
 
 func (r *Runner) ConnectVerification() {
 	r.scanner.ListenHandler.Phase.Set(scan.Scan)
+	rate := r.options.Rate
+	if rate <= 0 {
+		rate = 1
+	}
 	// Cap concurrent verification dials at the same open-file-aware limit used
 	// by the main connect scan, while still pacing with the configured rate.
 	soft := raiseOpenFileLimit()
-	swg := sizedwaitgroup.New(connectConcurrency(r.options.Rate, soft))
-	limiter := ratelimit.New(context.Background(), uint(r.options.Rate), time.Second)
+	swg := sizedwaitgroup.New(connectConcurrency(rate, soft))
+	limiter := newSmoothLimiter(context.Background(), rate)
 	defer limiter.Stop()
 
 	verifiedResult := result.NewResult()
 
 	for hostResult := range r.scanner.ScanResults.GetIPsPorts() {
-		limiter.Take()
-
 		swg.Add()
 		go func(hostResult *result.HostResult) {
 			defer swg.Done()
 
-			results := r.scanner.ConnectVerify(hostResult.IP, hostResult.Ports)
-			verifiedResult.SetPorts(hostResult.IP, results)
+			// Every port is a connection of its own, so each one takes a token.
+			var verified []*port.Port
+			for _, p := range hostResult.Ports {
+				limiter.Take()
+				verified = append(verified, r.scanner.ConnectVerify(hostResult.IP, []*port.Port{p})...)
+			}
+			verifiedResult.SetPorts(hostResult.IP, verified)
 			// PortThreshold marks a host Low after truncating its scan. Keep that
 			// state through verification so consumers can distinguish a complete
 			// sparse scan from a capped one. Low is metadata, not a reason to
@@ -1299,7 +1317,7 @@ func (r *Runner) BackgroundWorkers(ctx context.Context) {
 }
 
 func (r *Runner) RawSocketHostDiscovery(ip string) {
-	r.handleHostDiscovery(ip)
+	r.handleHostDiscovery(context.Background(), ip)
 }
 
 func (r *Runner) RawSocketEnumeration(ctx context.Context, ip string, p *port.Port) {
@@ -1385,7 +1403,9 @@ func (r *Runner) handleHostPort(ctx context.Context, host, payload string, p *po
 			return
 		}
 
-		r.limiter.Take()
+		if !r.takeLimiter(ctx) {
+			return
+		}
 		open, err := r.scanner.ConnectPort(host, payload, p, r.options.GetTimeout())
 		// Through a proxy, a refusal comes from the proxy itself, not the target.
 		if r.options.PortState && r.options.Proxy == "" && p.Protocol == protocol.TCP && scan.IsRefused(err) {
@@ -1404,8 +1424,10 @@ func (r *Runner) handleHostPort(ctx context.Context, host, payload string, p *po
 	}
 }
 
-func (r *Runner) handleHostDiscovery(host string) {
-	r.limiter.Take()
+func (r *Runner) handleHostDiscovery(ctx context.Context, host string) {
+	if !r.takeLimiter(ctx) {
+		return
+	}
 	// Pings
 	// - Icmp Echo Request
 	if r.options.IcmpEchoRequestProbe {

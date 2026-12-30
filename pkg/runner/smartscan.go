@@ -262,7 +262,9 @@ func (r *Runner) scanSinglePortOnTargets(ctx context.Context, targets []*net.IPN
 			if !r.canIScanIfCDN(ip, p) {
 				continue
 			}
-			r.limiter.Take()
+			if !r.takeLimiter(ctx) {
+				return
+			}
 			switch p.Protocol {
 			case protocol.TCP:
 				r.scanner.EnqueueTCP(ip, scan.Syn, p)
