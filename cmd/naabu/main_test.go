@@ -103,6 +103,15 @@ func (l *logRecorder) Write(data []byte, _ levels.Level) {
 	l.messages = append(l.messages, string(data))
 }
 
+// count returns how many messages were recorded. None of those who logged them is using
+// the logger anymore.
+func (l *logRecorder) count() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return len(l.messages)
+}
+
 func (l *logRecorder) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -342,7 +351,7 @@ func TestSignalShutdownBoundedTimeout(t *testing.T) {
 
 // TestSignalShutdownCancelRunsBeforeBlockingLogger checks that a log that can't be
 // written, as nobody is reading it anymore, neither prevents the enumeration from
-// being cancelled nor delays the timeout.
+// being cancelled, nor delays the timeout, nor prevents the process from exiting.
 func TestSignalShutdownCancelRunsBeforeBlockingLogger(t *testing.T) {
 	const timeout = 150 * time.Millisecond
 
@@ -391,26 +400,218 @@ func TestSignalShutdownCancelRunsBeforeBlockingLogger(t *testing.T) {
 				}, log.onInterrupt, log.exit)
 				done <- interrupted
 			}()
+			messages := 1 // the signal
+			if !stops {
+				messages++ // the lack of results
+			}
 			defer func() {
 				close(releaseRun)
 				unblockLogger()
 				for range done { // the logger is restored once nobody uses it
 				}
+				// neither those that were not waited for, as the logger was blocked
+				require.Eventually(t, func() bool { return logs.count() >= messages },
+					10*time.Second, time.Millisecond, "the interruption was not logged: %s", logs)
 			}()
 
 			require.Eventually(t, cancelled.Load, 5*time.Second, time.Millisecond,
 				"the enumeration was not cancelled while the logger was blocked")
-			time.Sleep(2 * timeout) // the logger is still blocked
-			unblockLogger()
 
+			// the logger is still blocked, and it's going to be until the process exits
 			select {
 			case interrupted := <-done:
 				assert.True(t, interrupted)
-			case <-time.After(30 * time.Second):
-				require.FailNow(t, "runWithSignalHandler did not return within 30s")
+			case <-time.After(5 * time.Second):
+				require.FailNowf(t, "blocked logger", "it prevents the process from exiting, only got to %v", log.all())
 			}
+			assert.Empty(t, logs.String(), "the logger was meant to be blocked")
+			assert.Equal(t, []string{"onInterrupt stopped=" + strconv.FormatBool(stops), "exit 1"}, log.all())
+
+			unblockLogger()
+			require.Eventually(t, func() bool { return logs.count() >= messages },
+				10*time.Second, time.Millisecond, "the interruption was not logged: %s", logs)
 			assert.Equal(t, []string{"onInterrupt stopped=" + strconv.FormatBool(stops), "exit 1"}, log.all())
 			assert.NotEmpty(t, logs.String(), "the interruption was not logged")
+		})
+	}
+}
+
+// newInterruptedOptions returns the options of a slow scan of the given ports, already
+// resumed from the second one, that is interrupted as soon as it finds the first port.
+func newInterruptedOptions(sigCh chan<- os.Signal, output string, ports []string) *runner.Options {
+	return &runner.Options{
+		Host:              []string{"127.0.0.1"},
+		Ports:             strings.Join(ports, ","),
+		ScanType:          runner.ConnectScan,
+		Rate:              10, // one connection every 100ms
+		Retries:           1,
+		SkipHostDiscovery: true,
+		Timeout:           2 * time.Second,
+		Silent:            true,
+		Output:            output,
+		ResumeCfg:         &runner.ResumeCfg{Seed: 42, Index: 1},
+		OnReceive: func(*result.HostResult) {
+			select {
+			case sigCh <- os.Interrupt:
+			default: // already sent
+			}
+		},
+	}
+}
+
+// outputTempFiles returns the temporary files with the results existing in dir
+func outputTempFiles(t *testing.T, dir string) []string {
+	t.Helper()
+
+	files, err := filepath.Glob(filepath.Join(dir, ".naabu-output-*"))
+	require.NoError(t, err)
+	return files
+}
+
+// TestSignalShutdownBlockedLoggerWithResults is like the test above, with the results of
+// a real scan: showing them requires the logger too. As it's not possible, they must not
+// be skipped once the scan is resumed.
+func TestSignalShutdownBlockedLoggerWithResults(t *testing.T) {
+	var (
+		log     eventLog
+		blocked atomic.Bool
+		results atomic.Int64
+	)
+	resumeFile := isolateResumeFile(t)
+	outputDir := t.TempDir()
+	output := filepath.Join(outputDir, "output.txt")
+	sigCh := make(chan os.Signal, 1)
+	options := newInterruptedOptions(sigCh, output, listenLoopback(t, 5))
+	options.OnResult = func(*result.HostResult) { results.Add(1) }
+	naabuRunner, err := runner.NewRunner(options)
+	require.NoError(t, err)
+
+	releaseLogger := make(chan struct{})
+	unblockLogger := sync.OnceFunc(func() { close(releaseLogger) })
+	logs := recordLogs(t, func() {
+		if blocked.Load() {
+			<-releaseLogger
+		}
+	})
+	defer func() {
+		unblockLogger()
+		// in place of the process that exits, everybody has to be done with the logger, the
+		// runner and the files before they are restored, closed and removed
+		require.Eventually(t, func() bool {
+			// without its temporary file, the output one can't be written anymore
+			attempted := naabuRunner.ResultsReported() || strings.Contains(logs.String(), "Could not write file")
+			return len(log.all()) == 2 && results.Load() == 1 && attempted &&
+				strings.Contains(logs.String(), "Received signal") &&
+				strings.Contains(logs.String(), "Creating resume file")
+		}, 10*time.Second, time.Millisecond, "something is still blocked: %s", logs)
+	}()
+
+	startedAt := time.Now()
+	runErr, interrupted := runUntilReturn(t, sigCh, shutdownWaitTimeout, func(ctx context.Context) error {
+		err := naabuRunner.RunEnumeration(ctx)
+		blocked.Store(true) // until the process exits
+		return err
+	}, func(stopped bool) {
+		// as main does
+		interruptCleanup(stopped, options, naabuRunner)
+		log.onInterrupt(stopped)
+	}, log.exit)
+
+	assert.NoError(t, runErr)
+	assert.True(t, interrupted)
+	assert.Less(t, time.Since(startedAt), 10*time.Second, "the blocked logger delayed the exit")
+	assert.Equal(t, []string{"onInterrupt stopped=true", "exit 1"}, log.all())
+	assert.Zero(t, results.Load(), "the logger was meant to be blocked")
+	assert.NotZero(t, currentProgress(options.ResumeCfg), "there was no progress to discard")
+	assert.Zero(t, readResumeFile(t, resumeFile), "the ports not reported would be skipped by -resume")
+	assert.NoFileExists(t, output, "the output file is not complete")
+	assert.Empty(t, outputTempFiles(t, outputDir), "a temporary file would be left behind by the forced exit")
+}
+
+// TestSignalShutdownFailedOutputDiscardsProgress checks that the ports that could not be
+// written to the output file are not skipped once the scan is resumed.
+func TestSignalShutdownFailedOutputDiscardsProgress(t *testing.T) {
+	var log eventLog
+	resumeFile := isolateResumeFile(t)
+	notFolder := filepath.Join(t.TempDir(), "file.txt")
+	require.NoError(t, os.WriteFile(notFolder, nil, 0o600))
+	sigCh := make(chan os.Signal, 1)
+	options := newInterruptedOptions(sigCh, filepath.Join(notFolder, "output.txt"), listenLoopback(t, 5))
+	naabuRunner, err := runner.NewRunner(options)
+	require.NoError(t, err)
+
+	runErr, interrupted := runUntilReturn(t, sigCh, shutdownWaitTimeout, naabuRunner.RunEnumeration, func(stopped bool) {
+		// as main does
+		interruptCleanup(stopped, options, naabuRunner)
+		log.onInterrupt(stopped)
+	}, log.exit)
+
+	require.NoError(t, runErr)
+	require.True(t, interrupted)
+	require.Equal(t, []string{"onInterrupt stopped=true", "exit 1"}, log.all())
+	assert.NotZero(t, currentProgress(options.ResumeCfg).Index, "there was no progress to discard")
+	assert.Zero(t, readResumeFile(t, resumeFile), "the ports not written would be skipped by -resume")
+}
+
+// TestSignalShutdownForcedExitRemovesOutputTempFile checks that the results that are not
+// complete are not left behind if reporting them takes too long.
+func TestSignalShutdownForcedExitRemovesOutputTempFile(t *testing.T) {
+	const sentinel = "sentinel\n"
+
+	for name, existing := range map[string]bool{"new file": false, "existing file": true} {
+		t.Run(name, func(t *testing.T) {
+			var log eventLog
+			resumeFile := isolateResumeFile(t)
+			outputDir := t.TempDir()
+			output := filepath.Join(outputDir, "output.txt")
+			if existing {
+				require.NoError(t, os.WriteFile(output, []byte(sentinel), 0o600))
+			}
+			sigCh := make(chan os.Signal, 1)
+			options := newInterruptedOptions(sigCh, output, listenLoopback(t, 2))
+			options.Stream = true // it doesn't wait for late responses
+			options.OnReceive = func(*result.HostResult) {}
+			release := make(chan struct{})
+			options.OnResult = func(*result.HostResult) {
+				sigCh <- os.Interrupt
+				<-release
+			}
+			naabuRunner, err := runner.NewRunner(options)
+			require.NoError(t, err)
+
+			enumeration := make(chan error, 1)
+			runErr, interrupted := runUntilReturn(t, sigCh, 150*time.Millisecond, func(ctx context.Context) error {
+				err := naabuRunner.RunEnumeration(ctx)
+				enumeration <- err
+				return err
+			}, func(stopped bool) {
+				assert.Len(t, outputTempFiles(t, outputDir), 1, "the results were meant to be written")
+				// as main does
+				interruptCleanup(stopped, options, naabuRunner)
+				log.onInterrupt(stopped)
+			}, log.exit)
+
+			assert.NoError(t, runErr)
+			assert.True(t, interrupted)
+			assert.Equal(t, []string{"onInterrupt stopped=false", "exit 1"}, log.all())
+			assert.Empty(t, outputTempFiles(t, outputDir), "a temporary file would be left behind by the forced exit")
+			if existing {
+				content, err := os.ReadFile(output)
+				assert.NoError(t, err)
+				assert.Equal(t, sentinel, string(content), "the existing output file was changed")
+			} else {
+				assert.NoFileExists(t, output, "the output file is not complete")
+			}
+			assert.Zero(t, readResumeFile(t, resumeFile), "the ports not reported would be skipped by -resume")
+
+			close(release)
+			select {
+			case err := <-enumeration:
+				assert.NoError(t, err)
+			case <-time.After(30 * time.Second):
+				require.FailNow(t, "the scan did not return within 30s")
+			}
+			require.NoError(t, naabuRunner.Close())
 		})
 	}
 }
