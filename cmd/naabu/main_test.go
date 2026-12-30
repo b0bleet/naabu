@@ -63,6 +63,7 @@ func runUntilReturn(
 	run func(context.Context) error,
 	onInterrupt func(stopped bool),
 	exit func(int),
+	progress ...func() int64,
 ) (error, bool) {
 	t.Helper()
 
@@ -75,7 +76,7 @@ func runUntilReturn(
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		err, interrupted := runWithSignalHandler(ctx, cancel, sigCh, timeout, run, onInterrupt, exit)
+		err, interrupted := runWithSignalHandler(ctx, cancel, sigCh, timeout, run, onInterrupt, exit, progress...)
 		done <- outcome{err: err, interrupted: interrupted}
 	}()
 
@@ -785,13 +786,12 @@ func listenSOCKS5(t *testing.T) string {
 	return listener.Addr().String()
 }
 
-// runInterruptedScan runs a real scan of the given number of hosts, from 127.0.0.1 on, that
-// is interrupted once it found an open port on each of them. It returns the runner, with the
-// results still to be reported, and the lines the output file has to contain.
-func runInterruptedScan(t *testing.T, options *runner.Options, hosts int) (*runner.Runner, []string) {
+// setProxiedScan configures the options to run a real scan of the given number of hosts, from
+// 127.0.0.1 on, that finds an open port on each of them. It returns the lines the output file
+// has to contain.
+func setProxiedScan(t *testing.T, options *runner.Options, hosts int) (expected []string) {
 	t.Helper()
 
-	var expected []string
 	for i := 1; i <= hosts; i++ {
 		ip := "127.0.0." + strconv.Itoa(i)
 		options.Host = append(options.Host, ip)
@@ -806,6 +806,16 @@ func runInterruptedScan(t *testing.T, options *runner.Options, hosts int) (*runn
 	options.Timeout = 2 * time.Second
 	options.Silent = true
 	options.ResumeCfg = &runner.ResumeCfg{Seed: 42}
+	return expected
+}
+
+// runInterruptedScan runs a real scan of the given number of hosts, from 127.0.0.1 on, that
+// is interrupted once it found an open port on each of them. It returns the runner, with the
+// results still to be reported, and the lines the output file has to contain.
+func runInterruptedScan(t *testing.T, options *runner.Options, hosts int) (*runner.Runner, []string) {
+	t.Helper()
+
+	expected := setProxiedScan(t, options, hosts)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -874,6 +884,156 @@ func TestSignalShutdownSlowProgressingReportingCompletes(t *testing.T) {
 	assert.ElementsMatch(t, ips, reported.all(), "OnResult must be called once for each host")
 	assert.Equal(t, checkpoint, readResumeFile(t, resumeFile), "the scan can't be resumed from where it got to")
 	assert.EqualValues(t, 1, closed.Load(), "the runner must be closed, once")
+}
+
+// TestSignalShutdownSlowProgressingEnumerationReportingCompletes checks that a signal received
+// once the scan is over, while the enumeration itself is reporting the results, doesn't prevent
+// it from completing, no matter how long it takes: nobody else would write the output file, as
+// the enumeration is still using the runner. The timeout only applies without any progress.
+func TestSignalShutdownSlowProgressingEnumerationReportingCompletes(t *testing.T) {
+	const timeout = 250 * time.Millisecond
+
+	t.Run("progressing", func(t *testing.T) {
+		const (
+			hosts   = 12
+			perHost = 60 * time.Millisecond // way longer than the timeout for all the hosts
+		)
+		var (
+			log, reported eventLog
+			closed        atomic.Int64
+			interruptedAt time.Time
+			signalledAt   time.Time
+		)
+		resumeFile := isolateResumeFile(t)
+		sigCh := make(chan os.Signal, 1)
+		output := filepath.Join(t.TempDir(), "out.txt")
+		options := &runner.Options{
+			Output:    output,
+			OnReceive: func(*result.HostResult) {},
+			OnResult: func(hostResult *result.HostResult) { // calls never overlap
+				if signalledAt.IsZero() {
+					signalledAt = time.Now()
+					sigCh <- os.Interrupt
+				}
+				time.Sleep(perHost)
+				reported.add(hostResult.IP)
+			},
+			OnClose: func() { closed.Add(1) },
+		}
+		expected := setProxiedScan(t, options, hosts)
+		naabuRunner, err := runner.NewRunner(options)
+		require.NoError(t, err)
+
+		returned := make(chan struct{})
+		runErr, interrupted := runUntilReturn(t, sigCh, timeout, func(ctx context.Context) error {
+			defer close(returned)
+			return naabuRunner.RunEnumeration(ctx)
+		}, func(stopped bool) {
+			interruptedAt = time.Now()
+			interruptCleanup(stopped, options, naabuRunner) // as main does
+			log.onInterrupt(stopped)
+		}, log.exit, naabuRunner.OutputProgress)
+
+		// what follows is what is left once the process exits
+		completed := naabuRunner.ResultsReported()
+		content, readErr := os.ReadFile(output)
+		reportedIPs := reported.all()
+		runnerClosed := closed.Load()
+		// if it was given up, the output file must be written before its folder is removed
+		select {
+		case <-returned:
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "the enumeration did not return within 10s")
+		}
+
+		assert.NoError(t, runErr)
+		assert.True(t, interrupted)
+		assert.Equal(t, []string{"onInterrupt stopped=true", "exit 1"}, log.all(),
+			"the enumeration was given up despite the progress")
+		assert.Greater(t, interruptedAt.Sub(signalledAt), timeout, "the results were meant to take longer than the timeout")
+		assert.True(t, completed, "the results were not reported")
+		if assert.NoError(t, readErr, "the output file is lost") {
+			assert.ElementsMatch(t, expected, strings.Fields(string(content)), "each host must be written, once")
+		}
+		var ips []string
+		for _, line := range expected {
+			ips = append(ips, strings.TrimSuffix(line, ":80"))
+		}
+		assert.ElementsMatch(t, ips, reportedIPs, "OnResult must be called once for each host")
+		assert.EqualValues(t, 1, runnerClosed, "the runner must be closed, once")
+		assert.Equal(t, currentProgress(options.ResumeCfg), readResumeFile(t, resumeFile),
+			"the ports already reported would be scanned again by -resume")
+	})
+
+	// The progress only matters as long as there is some: an enumeration that is stuck, either
+	// while scanning or while reporting, can't prevent the process from exiting.
+	for name, reporting := range map[string]bool{"stalled scan": false, "stalled reporting": true} {
+		t.Run(name, func(t *testing.T) {
+			var (
+				log                        eventLog
+				closed                     atomic.Int64
+				signalledAt, interruptedAt time.Time
+				signal                     sync.Once
+			)
+			isolateResumeFile(t)
+			sigCh := make(chan os.Signal, 1)
+			release := make(chan struct{})
+			output := filepath.Join(t.TempDir(), "out.txt")
+			stall := func(*result.HostResult) {
+				signal.Do(func() {
+					signalledAt = time.Now()
+					sigCh <- os.Interrupt
+				})
+				<-release
+			}
+			options := &runner.Options{
+				Output:    output,
+				OnReceive: func(*result.HostResult) {},
+				OnClose:   func() { closed.Add(1) },
+			}
+			if reporting {
+				options.OnResult = stall
+			} else {
+				options.OnReceive = stall // the scan waits for it to return
+			}
+			setProxiedScan(t, options, 3)
+			naabuRunner, err := runner.NewRunner(options)
+			require.NoError(t, err)
+
+			returned := make(chan struct{})
+			defer func() {
+				close(release)
+				// in place of the process that exits, the runner and the output file must not be
+				// used anymore before they are closed and removed
+				select {
+				case <-returned:
+				case <-time.After(10 * time.Second):
+					require.FailNow(t, "the enumeration did not return within 10s")
+				}
+				require.NoError(t, naabuRunner.Close())
+			}()
+
+			runErr, interrupted := runUntilReturn(t, sigCh, timeout, func(ctx context.Context) error {
+				defer close(returned)
+				return naabuRunner.RunEnumeration(ctx)
+			}, func(stopped bool) {
+				interruptedAt = time.Now()
+				interruptCleanup(stopped, options, naabuRunner) // as main does
+				log.onInterrupt(stopped)
+			}, log.exit, naabuRunner.OutputProgress)
+
+			assert.NoError(t, runErr)
+			assert.True(t, interrupted)
+			assert.Equal(t, []string{"onInterrupt stopped=false", "exit 1"}, log.all())
+			assert.Equal(t, reporting, naabuRunner.OutputProgress() > 0, "it was not meant to be stuck there")
+			waited := interruptedAt.Sub(signalledAt)
+			assert.GreaterOrEqual(t, waited, timeout, "the enumeration was not given enough time to stop")
+			assert.Less(t, waited, 5*time.Second, "the timeout was not respected")
+			assert.False(t, naabuRunner.ResultsReported())
+			assert.NoFileExists(t, output, "the output file was written while the enumeration was stuck")
+			assert.Zero(t, closed.Load(), "the runner was closed while it's still being used")
+		})
+	}
 }
 
 // TestSignalShutdownStalledReportingLogsOutputFile checks that the results are given up once

@@ -1831,6 +1831,118 @@ func TestRunEnumerationCancelDuringNmapStopsNmapAndDoesNotRelaunch(t *testing.T)
 	}
 }
 
+// arpMarkerEnv is the variable that tells the fake arp which file to write to
+const arpMarkerEnv = "NAABU_TEST_ARP_MARKER"
+
+// installSlowArp puts a shell script named arp, used to look for the mac address of the
+// private ips, before the real one in PATH. Each time it's executed it takes 0.2s, unless
+// speedUp was called, and it doesn't find anything. The ips it was executed for so far are
+// returned by lookups.
+func installSlowArp(t *testing.T) (lookups func() []string, speedUp func()) {
+	t.Helper()
+
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a shell script to be used in place of arp")
+	}
+
+	dir := t.TempDir()
+	marker, fast := filepath.Join(dir, "executed"), filepath.Join(dir, "executed.fast")
+	executable := filepath.Join(dir, "arp")
+	script := strings.Join([]string{
+		"#!/bin/sh",
+		`echo "$2" >> "$` + arpMarkerEnv + `"`, // arp -n ip
+		`[ -e "$` + arpMarkerEnv + `.fast" ] || sleep 0.2`,
+		"exit 1",
+	}, "\n") + "\n"
+	require.NoError(t, os.WriteFile(executable, []byte(script), 0o755))
+	t.Setenv(arpMarkerEnv, marker)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	found, err := exec.LookPath("arp")
+	require.NoError(t, err)
+	require.Equal(t, executable, found, "the real arp would be executed")
+
+	lookups = func() []string {
+		content, err := os.ReadFile(marker)
+		if err != nil {
+			return nil // never executed
+		}
+		return strings.Fields(string(content))
+	}
+	speedUp = func() { require.NoError(t, os.WriteFile(fast, nil, 0o600)) }
+	return lookups, speedUp
+}
+
+// TestRunEnumerationCancelDuringNmapHostCollectionStopsPromptly checks that the scan stops
+// promptly even if it's cancelled while the hosts for nmap are being collected: that takes a
+// while, as the mac address of each private ip is looked up. The process would be forced to
+// exit otherwise, without reporting any of them.
+func TestRunEnumerationCancelDuringNmapHostCollectionStopsPromptly(t *testing.T) {
+	const hosts = 20 // 4s to collect all of them
+
+	var targets, ips, expected []string
+	for i := 1; i <= hosts; i++ {
+		ip := "10.255.255." + strconv.Itoa(i)
+		ips = append(ips, ip)
+		// neither probed nor looked up on external services, unlike ranges
+		targets = append(targets, net.JoinHostPort(ip, "80"))
+		expected = append(expected, net.JoinHostPort(ip, "8080"))
+	}
+	var reported []string // calls to OnResult never overlap
+	options := &Options{
+		Host:              targets,
+		ScanType:          ConnectScan,
+		Rate:              100,
+		Retries:           1,
+		WarmUpTime:        1,
+		SkipHostDiscovery: true,
+		Timeout:           2 * time.Second,
+		Silent:            true,
+		Stream:            true,
+		Passive:           true,
+		OnReceive:         func(*result.HostResult) {},
+	}
+	report := trackReport(t, options)
+	options.OnResult = func(hostResult *result.HostResult) {
+		report.results.Add(1)
+		reported = append(reported, hostResult.IP)
+	}
+	report.installFakeNmap(t, options)
+	lookups, speedUp := installSlowArp(t)
+
+	runner, err := NewRunner(options)
+	require.NoError(t, err)
+	for _, ip := range ips {
+		runner.scanner.ScanResults.AddPort(ip, &port.Port{Port: 8080, Protocol: protocol.TCP})
+	}
+
+	enumeration := startEnumeration(t, context.Background(), runner)
+	require.Eventually(t, func() bool { return len(lookups()) > 0 },
+		20*time.Second, time.Millisecond, "the hosts must be being collected before cancelling the scan")
+
+	returnedAfter := enumeration.cancelAndWait(t) // it requires nil to be returned
+	assert.Less(t, len(lookups()), hosts, "all the hosts were collected despite the cancellation")
+	assert.Less(t, returnedAfter, time.Second, "the scan did not stop promptly")
+	report.assertNothing(t)
+
+	// the results are not affected by the lookups that might be still in progress
+	speedUp()
+	showResultsOnExit(t, runner)
+
+	assert.NoFileExists(t, report.nmapMarker, "nmap was executed on exit")
+	assert.True(t, runner.ResultsReported())
+	output, err := os.ReadFile(report.output)
+	if assert.NoError(t, err, "the output file must be written") {
+		assert.ElementsMatch(t, expected, strings.Fields(string(output)), "each host must be written, once")
+	}
+	assert.ElementsMatch(t, ips, reported, "OnResult must be called once for each host")
+
+	// arp must not be executed anymore once its folder is removed
+	require.Eventually(t, func() bool { return len(lookups()) == 2*hosts }, 10*time.Second, time.Millisecond,
+		"each host must be looked up once by the scan and once on exit")
+	require.NoError(t, runner.Close())
+}
+
 // TestRunEnumerationCancelDuringOutputDoesNotDuplicate checks that a cancellation
 // received while the results are being reported doesn't report them twice.
 func TestRunEnumerationCancelDuringOutputDoesNotDuplicate(t *testing.T) {
