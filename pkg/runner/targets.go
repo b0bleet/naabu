@@ -58,8 +58,7 @@ func (r *Runner) loadContext(ctx context.Context) error {
 		return err
 	}
 	r.setTargetsFile(targetfile)
-	// Nobody needs it once it's processed. If the process is forced to exit earlier,
-	// it's up to who does it to call CleanupTargetsFile.
+	// nobody needs it once it's processed
 	defer func() {
 		if err := r.CleanupTargetsFile(); err != nil {
 			gologger.Error().Msgf("Could not remove temp input: %s\n", err)
@@ -327,6 +326,9 @@ func (r *Runner) mergeToFile(ctx context.Context) (filename string, err error) {
 	if err != nil {
 		return "", err
 	}
+	// Reading the targets might take forever. If the process is forced to exit earlier,
+	// it's up to who does it to call CleanupTargetsFile.
+	r.setTargetsFile(tempInput.Name())
 	defer func() {
 		if closeErr := tempInput.Close(); closeErr != nil {
 			gologger.Error().Msgf("Could not close temp input: %s\n", closeErr)
@@ -334,10 +336,11 @@ func (r *Runner) mergeToFile(ctx context.Context) (filename string, err error) {
 		if err == nil {
 			return
 		}
-		// the caller doesn't know about the file, nobody else would remove it
-		if removeErr := os.Remove(tempInput.Name()); removeErr != nil {
+		// the caller doesn't know about the file, unless it was already removed
+		if removeErr := os.Remove(tempInput.Name()); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			gologger.Error().Msgf("Could not remove temp input: %s\n", removeErr)
 		}
+		r.setTargetsFile("")
 	}()
 
 	// target defined via CLI argument

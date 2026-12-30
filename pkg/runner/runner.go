@@ -64,8 +64,12 @@ type Runner struct {
 	closeStreamOnce sync.Once
 	streamClosed    atomic.Bool
 
-	outputReported       atomic.Bool // the results were, or are being, reported
+	outputStarted        atomic.Bool // the results were, or are being, reported
+	outputReported       atomic.Bool // the results were reported, without errors
 	verificationComplete atomic.Bool // the results only include verified ports
+
+	outputTempFileMu sync.Mutex // guards outputTempFile
+	outputTempFile   string     // file with the results not reported yet, if any
 }
 
 type Target struct {
@@ -290,6 +294,7 @@ func (r *Runner) RunEnumeration(pctx context.Context) error {
 	defer cancel()
 
 	// the runner might have been used for another enumeration already
+	r.outputStarted.Store(false)
 	r.outputReported.Store(false)
 	r.verificationComplete.Store(false)
 
@@ -893,23 +898,53 @@ func (r *Runner) ShowScanResultOnExit() {
 	r.reportOutputOnce(r.scanner.ScanResults)
 }
 
-// ResultsReported returns whether the results of the last enumeration were, or are
-// being, reported: either by the enumeration itself or by ShowScanResultOnExit.
+// ResultsReported returns whether the results of the last enumeration were reported,
+// either by the enumeration itself or by ShowScanResultOnExit. They were not if it's still
+// in progress, nor if it wasn't possible to write all of them to the output file.
 func (r *Runner) ResultsReported() bool {
 	return r.outputReported.Load()
 }
 
 // reportOutputOnce reports the results of the current enumeration, unless it was
-// already done. The output file would be truncated, and OnResult called again.
+// already attempted. The output file would be replaced, and OnResult called again.
 func (r *Runner) reportOutputOnce(results *result.Result) {
-	if r.outputReported.CompareAndSwap(false, true) {
-		r.handleOutput(results)
+	if !r.outputStarted.CompareAndSwap(false, true) {
+		return
 	}
+	// the errors were already logged
+	if err := r.handleOutput(results); err == nil {
+		r.outputReported.Store(true)
+	}
+}
+
+func (r *Runner) setOutputTempFile(path string) {
+	r.outputTempFileMu.Lock()
+	defer r.outputTempFileMu.Unlock()
+
+	r.outputTempFile = path
+}
+
+// CleanupOutputTempFile removes the temporary file with the results that are still being
+// reported, if any. It's meant to be called, at any time and more than once, if the process
+// is forced to exit: the output file might not be written afterwards.
+func (r *Runner) CleanupOutputTempFile() error {
+	r.outputTempFileMu.Lock()
+	path := r.outputTempFile
+	r.outputTempFile = ""
+	r.outputTempFileMu.Unlock()
+
+	if path == "" {
+		return nil
+	}
+	return os.RemoveAll(path)
 }
 
 // Close runner instance
 func (r *Runner) Close() error {
 	if err := r.CleanupTargetsFile(); err != nil {
+		return err
+	}
+	if err := r.CleanupOutputTempFile(); err != nil {
 		return err
 	}
 	if err := r.scanner.IPRanger.Hosts.Close(); err != nil {
@@ -1246,7 +1281,9 @@ func (r *Runner) SetInterface(interfaceName string) error {
 	return nil
 }
 
-func (r *Runner) handleOutput(scanResults *result.Result) {
+// handleOutput reports the results. The errors that prevent any of them from being part of
+// the output file are logged, the first one is returned too.
+func (r *Runner) handleOutput(scanResults *result.Result) error {
 	var (
 		file   *outputFile // nil if there is no output file
 		err    error
@@ -1268,13 +1305,13 @@ func (r *Runner) handleOutput(scanResults *result.Result) {
 		outputFolder := filepath.Dir(output)
 		if mkdirErr := os.MkdirAll(outputFolder, 0700); mkdirErr != nil {
 			gologger.Error().Msgf("Could not create output folder %s: %s\n", outputFolder, mkdirErr)
-			return
+			return mkdirErr
 		}
 
-		file, err = createOutputFile(output)
+		file, err = createOutputFile(output, r.setOutputTempFile)
 		if err != nil {
 			gologger.Error().Msgf("Could not create file %s: %s\n", output, err)
-			return
+			return err
 		}
 		// only has effect if it's not committed, e.g. because OnResult panicked
 		defer file.discard()
@@ -1473,8 +1510,10 @@ func (r *Runner) handleOutput(scanResults *result.Result) {
 	if file != nil {
 		if err := file.commit(); err != nil {
 			gologger.Error().Msgf("Could not write file %s: %s\n", output, err)
+			return err
 		}
 	}
+	return nil
 }
 
 func ipMatchesIpVersions(ip string, ipVersions ...string) bool {

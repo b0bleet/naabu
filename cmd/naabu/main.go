@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -19,8 +20,15 @@ import (
 	pdcpauth "github.com/projectdiscovery/utils/auth/pdcp"
 )
 
-// shutdownWaitTimeout is how long an interrupted enumeration is given to stop
-const shutdownWaitTimeout = 5 * time.Second
+const (
+	// shutdownWaitTimeout is how long an interrupted enumeration is given to stop
+	shutdownWaitTimeout = 5 * time.Second
+	// shutdownLogTimeout is how long each message can delay the exit
+	shutdownLogTimeout = 250 * time.Millisecond
+	// shutdownBlockedTimeout is how long the results are given to be shown once a message
+	// has already been waiting for shutdownLogTimeout
+	shutdownBlockedTimeout = time.Second
+)
 
 func main() {
 	// Parse the command line flags and read config files
@@ -128,27 +136,78 @@ func main() {
 	}()
 }
 
+// pendingLogs is how many calls to logBounded were not able to log yet
+var pendingLogs atomic.Int64
+
+// logBounded calls fn, which logs something, and waits for it to return for up to limit.
+// That takes forever if the logs are blocked, as nobody is reading them anymore.
+func logBounded(limit time.Duration, fn func()) {
+	pendingLogs.Add(1)
+	runBounded(limit, func() {
+		defer pendingLogs.Add(-1)
+		fn()
+	})
+}
+
+// runBounded calls fn and waits for it to return for up to limit, then it's left running
+// in background. It returns whether it completed.
+func runBounded(limit time.Duration, fn func()) bool {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// showPartialResults shows the results of an interrupted enumeration and returns whether
+// it's done. That takes as long as OnResult and the output file require, but it's hopeless
+// if the logs are blocked: the results are shown in the same way.
+func showPartialResults(naabuRunner *runner.Runner) bool {
+	if pendingLogs.Load() == 0 {
+		naabuRunner.ShowScanResultOnExit()
+		return true
+	}
+	return runBounded(shutdownBlockedTimeout, naabuRunner.ShowScanResultOnExit)
+}
+
 // interruptCleanup shows the results found so far by an interrupted enumeration, saves
 // its progress and closes the runner. If the enumeration didn't stop it's still using
-// the runner: the results are not shown and only its temporary file is removed.
+// the runner: the results are not shown and only its temporary files are removed. The same
+// applies if it's not possible to show the results.
 //
 // A resumed scan doesn't report the ports found by the interrupted one. If they were
 // not reported by the latter either, the progress is discarded: they would be lost.
 func interruptCleanup(stopped bool, options *runner.Options, naabuRunner *runner.Runner) {
 	if stopped && naabuRunner != nil {
-		naabuRunner.ShowScanResultOnExit()
+		stopped = showPartialResults(naabuRunner)
 	}
 
 	// Try to save resume config if needed, it can be used concurrently
 	if options != nil && options.ResumeCfg != nil && options.ResumeCfg.ShouldSaveResume() {
 		resumeCfg := options.ResumeCfg
-		if !stopped || (naabuRunner != nil && !naabuRunner.ResultsReported()) {
-			gologger.Info().Msgf("The results were not reported, the scan will start over once resumed\n")
+		startOver := !stopped || (naabuRunner != nil && !naabuRunner.ResultsReported())
+		if startOver {
 			resumeCfg = runner.NewResumeCfg()
 		}
-		gologger.Info().Msgf("Creating resume file: %s\n", runner.DefaultResumeFilePath())
+		logBounded(shutdownLogTimeout, func() {
+			if startOver {
+				gologger.Info().Msgf("The results were not reported, the scan will start over once resumed\n")
+			}
+			gologger.Info().Msgf("Creating resume file: %s\n", runner.DefaultResumeFilePath())
+		})
 		if err := resumeCfg.SaveResumeConfig(); err != nil {
-			gologger.Error().Msgf("Couldn't create resume file: %s\n", err)
+			logBounded(shutdownLogTimeout, func() {
+				gologger.Error().Msgf("Couldn't create resume file: %s\n", err)
+			})
 		}
 	}
 
@@ -158,13 +217,22 @@ func interruptCleanup(stopped bool, options *runner.Options, naabuRunner *runner
 
 	if !stopped {
 		if err := naabuRunner.CleanupTargetsFile(); err != nil {
-			gologger.Error().Msgf("Couldn't remove the temporary file with the targets: %s\n", err)
+			logBounded(shutdownLogTimeout, func() {
+				gologger.Error().Msgf("Couldn't remove the temporary file with the targets: %s\n", err)
+			})
+		}
+		if err := naabuRunner.CleanupOutputTempFile(); err != nil {
+			logBounded(shutdownLogTimeout, func() {
+				gologger.Error().Msgf("Couldn't remove the temporary file with the results: %s\n", err)
+			})
 		}
 		return
 	}
 
 	if err := naabuRunner.Close(); err != nil {
-		gologger.Error().Msgf("Couldn't close runner: %s\n", err)
+		logBounded(shutdownLogTimeout, func() {
+			gologger.Error().Msgf("Couldn't close runner: %s\n", err)
+		})
 	}
 }
 
@@ -216,7 +284,8 @@ func runWithSignalHandler(
 	}
 
 	// Cancel context to stop ongoing tasks. Nothing is logged until the wait is over, as
-	// that blocks if nobody is reading the logs: it must delay neither of them.
+	// that blocks if nobody is reading the logs: it must delay neither of them, nor prevent
+	// the process from exiting.
 	cancel()
 
 	stopped := false
@@ -234,11 +303,13 @@ func runWithSignalHandler(
 		}
 	}
 
-	// warnings are not shown by default
-	gologger.Info().Msgf("Received signal: %s, exiting...\n", sig)
-	if !stopped {
-		gologger.Info().Msgf("The scan did not stop within %s, exiting without reporting results\n", timeout)
-	}
+	logBounded(shutdownLogTimeout, func() {
+		// warnings are not shown by default
+		gologger.Info().Msgf("Received signal: %s, exiting...\n", sig)
+		if !stopped {
+			gologger.Info().Msgf("The scan did not stop within %s, exiting without reporting results\n", timeout)
+		}
+	})
 
 	onInterrupt(stopped)
 	exit(1)

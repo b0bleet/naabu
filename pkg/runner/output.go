@@ -2,7 +2,9 @@ package runner
 
 import (
 	"bufio"
+	"crypto/rand"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -132,41 +134,43 @@ func (r *Result) JSON(excludedFields []string) ([]byte, error) {
 	return json.Marshal(filteredMap)
 }
 
-var (
-	NumberOfCsvFieldsErr = errors.New("exported fields don't match csv tags")
-	headers              = []string{}
-)
+var NumberOfCsvFieldsErr = errors.New("exported fields don't match csv tags")
 
-func (r *Result) CSVHeaders(excludedFields []string) ([]string, error) {
-	ty := reflect.TypeOf(*r)
+// csvColumns returns the fields of Result, in order, that are part of the csv output. They
+// can be excluded by their csv tag or, as it's possible with json, by their own name.
+func csvColumns(excludedFields []string) []reflect.StructField {
+	excluded := func(name string) bool {
+		return slices.ContainsFunc(excludedFields, func(field string) bool { return strings.EqualFold(field, name) })
+	}
+
+	var columns []reflect.StructField
+	ty := reflect.TypeOf(Result{})
 	for i := 0; i < ty.NumField(); i++ {
 		field := ty.Field(i)
 		csvTag := field.Tag.Get("csv")
-		if !slices.Contains(headers, csvTag) && !slices.Contains(excludedFields, csvTag) {
-			headers = append(headers, csvTag)
+		if csvTag == "" || excluded(csvTag) || excluded(field.Name) {
+			continue
 		}
+		columns = append(columns, field)
+	}
+	return columns
+}
+
+// CSVHeaders returns the names of the columns, in the same order as CSVFields
+func (r *Result) CSVHeaders(excludedFields []string) ([]string, error) {
+	var headers []string
+	for _, column := range csvColumns(excludedFields) {
+		headers = append(headers, column.Tag.Get("csv"))
 	}
 	return headers, nil
 }
 
+// CSVFields returns the values of the columns, in the same order as CSVHeaders
 func (r *Result) CSVFields(excludedFields []string) ([]string, error) {
-	data := *r
-	if len(excludedFields) > 0 {
-		if filteredData, err := structs.FilterStruct(data, nil, excludedFields); err == nil {
-			data = filteredData
-		}
-	}
-
 	var fields []string
-	vl := reflect.ValueOf(data)
-	ty := reflect.TypeOf(data)
-	for i := 0; i < vl.NumField(); i++ {
-		field := vl.Field(i)
-		csvTag := ty.Field(i).Tag.Get("csv")
-		fieldValue := field.Interface()
-		if slices.Contains(headers, csvTag) {
-			fields = append(fields, fmt.Sprint(fieldValue))
-		}
+	vl := reflect.ValueOf(*r)
+	for _, column := range csvColumns(excludedFields) {
+		fields = append(fields, fmt.Sprint(vl.FieldByIndex(column.Index).Interface()))
 	}
 	return fields, nil
 }
@@ -308,39 +312,223 @@ func writeCSVRow(data *Result, writer *csv.Writer, excludedFields []string) {
 // outputFile is the file with the results. Unless it's something else than a regular
 // file, such as a named pipe, nobody notices any change to it until it's committed: the
 // process might be forced to exit while the results are still being reported.
+//
+// Until then they are staged in a temporary file, which then replaces the output one. If
+// that can't be done without side effects, e.g. because the latter has other links, its
+// content is overwritten instead.
 type outputFile struct {
-	path     string
-	file     *os.File
-	tmpPath  string // the file actually written, empty if it's path
-	writeErr error  // the first one
+	path     string               // links are already resolved
+	file     *os.File             // the one being written
+	tmpPath  string               // of file, empty if it's not a temporary one
+	target   *os.File             // to be overwritten, nil if it has to be replaced instead
+	track    func(tmpPath string) // told about tmpPath each time it changes
+	writeErr error                // the first one
 	closed   bool
 }
 
-// createOutputFile creates the file with the results, or replaces the existing one
-func createOutputFile(path string) (*outputFile, error) {
-	info, err := os.Lstat(path)
-	exists := err == nil
-	if (!exists && !errors.Is(err, os.ErrNotExist)) || (exists && !info.Mode().IsRegular()) {
-		// replacing it would break links, devices and named pipes
-		file, err := os.Create(path)
-		if err != nil {
-			return nil, err
-		}
-		return &outputFile{path: path, file: file}, nil
-	}
+// createOutputFile creates the file with the results, or replaces the existing one. As
+// long as there is a temporary file somebody else might have to remove, its path is the
+// last one track was called with.
+func createOutputFile(path string, track func(tmpPath string)) (*outputFile, error) {
+	o := &outputFile{path: path, track: track}
 
-	file, err := os.CreateTemp(filepath.Dir(path), outputTempPattern)
-	if err != nil && exists {
-		// the folder might not be writable even though the file is, see commit
-		file, err = os.CreateTemp("", outputTempPattern)
+	target, exists, err := resolveOutputPath(path)
+	switch {
+	case err != nil:
+		// either it's not a regular file or it can't be accessed, let the system decide
+		o.file, err = os.Create(path)
+	case exists:
+		o.path = target
+		err = o.stageExisting()
+	default:
+		o.path = target
+		// the permissions are the ones of os.Create
+		err = o.createSibling(0666)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if exists {
-		_ = file.Chmod(info.Mode().Perm())
+	return o, nil
+}
+
+// errNotStageable is returned for the output files that can only be written directly
+var errNotStageable = errors.New("not a regular file")
+
+// resolveOutputPath returns the path of the regular file that is written by opening the
+// given one, following the links, and whether it already exists.
+func resolveOutputPath(path string) (target string, exists bool, err error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, false, nil
 	}
-	return &outputFile{path: path, file: file, tmpPath: file.Name()}, nil
+	if err != nil {
+		return "", false, err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		if !info.Mode().IsRegular() {
+			return "", false, errNotStageable
+		}
+		return path, true, nil
+	}
+
+	// Ask the system first: it might refuse to follow links that somebody else created in
+	// a shared folder, while nothing prevents them from being read.
+	info, err = os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		target, err = resolveDanglingLink(path)
+		return target, false, err
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", false, errNotStageable
+	}
+	target, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false, err
+	}
+	// the links to the files of a process, e.g. /dev/stdout, might be outdated
+	resolved, err := os.Lstat(target)
+	if err != nil {
+		return "", false, err
+	}
+	if !os.SameFile(info, resolved) {
+		return "", false, fmt.Errorf("%s is not what %s refers to", target, path)
+	}
+	return target, true, nil
+}
+
+// resolveDanglingLink returns the path of the file that would be created by opening a
+// link, or a chain of them, to a missing file. The folder of the latter must exist.
+func resolveDanglingLink(path string) (string, error) {
+	const maxLinks = 40 // as linux does
+
+	for i := 0; i < maxLinks; i++ {
+		link, err := os.Readlink(path)
+		if err != nil {
+			return "", err
+		}
+		// not joined, that would mistake what precedes ".." for a folder even if it's a link
+		dir, name := filepath.Split(link)
+		if !filepath.IsAbs(link) {
+			dir = filepath.Dir(path) + string(filepath.Separator) + dir
+		}
+		if dir, err = filepath.EvalSymlinks(dir); err != nil {
+			return "", err
+		}
+		path = filepath.Join(dir, name)
+
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return path, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return "", fmt.Errorf("%s was just created", path)
+		}
+	}
+	return "", errors.New("too many links")
+}
+
+// stageExisting prepares to write the results to an existing file, without changing it
+func (o *outputFile) stageExisting() error {
+	// It has to be possible to write to the file, even if it's going to be replaced. The
+	// flags matter, some systems refuse to open files that somebody else created in a
+	// shared folder only if they might be created.
+	target, err := os.OpenFile(o.path, os.O_WRONLY|os.O_CREATE|oNoFollow, 0666)
+	if err != nil {
+		return err
+	}
+	info, err := target.Stat()
+	if err != nil {
+		_ = target.Close()
+		return err
+	}
+	if !info.Mode().IsRegular() { // not anymore
+		o.file = target
+		return nil
+	}
+
+	// the other links to the file would still refer to the previous content
+	if links, err := countLinks(target); err == nil && links == 1 {
+		if err := o.createReplacement(target, info.Mode().Perm()); err == nil {
+			_ = target.Close()
+			return nil
+		}
+	}
+
+	// in a shared folder, its permissions must remain the default ones
+	o.file, err = os.CreateTemp("", outputTempPattern)
+	if err != nil {
+		_ = target.Close()
+		return err
+	}
+	o.setTempPath(o.file.Name())
+	o.target = target
+	return nil
+}
+
+// createReplacement creates the temporary file that is going to replace an existing one,
+// with the same owner and permissions. There is no temporary file if it fails.
+func (o *outputFile) createReplacement(existing *os.File, perm os.FileMode) error {
+	// only accessible by the current user until then
+	if err := o.createSibling(0600); err != nil {
+		return err
+	}
+	err := copyOwner(o.file, existing)
+	if err == nil {
+		err = o.file.Chmod(perm)
+	}
+	if err != nil {
+		_ = o.file.Close()
+		o.removeTemp()
+	}
+	return err
+}
+
+// createSibling creates the temporary file in the folder of the output one, which is
+// required to replace it. Unlike with os.CreateTemp, it's up to the system to restrict
+// the permissions according to the umask, that can't be read without changing it.
+func (o *outputFile) createSibling(perm os.FileMode) error {
+	const attempts = 100
+
+	var err error
+	for i := 0; i < attempts; i++ {
+		var suffix [8]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return err
+		}
+		name := strings.Replace(outputTempPattern, "*", hex.EncodeToString(suffix[:]), 1)
+		tmpPath := filepath.Join(filepath.Dir(o.path), name)
+
+		var file *os.File
+		file, err = os.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
+		if err == nil {
+			o.file = file
+			o.setTempPath(tmpPath)
+			return nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	return err
+}
+
+func (o *outputFile) setTempPath(tmpPath string) {
+	o.tmpPath = tmpPath
+	o.track(tmpPath)
+}
+
+// removeTemp removes the temporary file, if any
+func (o *outputFile) removeTemp() {
+	if o.tmpPath != "" {
+		_ = os.Remove(o.tmpPath)
+		o.setTempPath("")
+	}
 }
 
 // Write implements io.Writer
@@ -353,32 +541,68 @@ func (o *outputFile) Write(p []byte) (int, error) {
 }
 
 // commit makes the results available. If they are not complete, as it wasn't possible
-// to write some of them, the existing file is left untouched.
+// to write some of them, the existing file is left untouched. If they are, but it's not
+// possible to write them to the output file, the error tells where they are.
 func (o *outputFile) commit() error {
 	defer o.discard()
+
+	if o.writeErr != nil {
+		return fmt.Errorf("incomplete results: %w", o.writeErr)
+	}
+	if o.target != nil {
+		return o.overwrite(o.target, o.file)
+	}
 
 	o.closed = true
 	if err := o.file.Close(); err != nil {
 		return err
 	}
 	if o.tmpPath == "" {
-		return nil // write errors were already reported
-	}
-	if o.writeErr != nil {
-		return fmt.Errorf("incomplete results: %w", o.writeErr)
-	}
-
-	renameErr := os.Rename(o.tmpPath, o.path)
-	if renameErr == nil {
-		o.tmpPath = ""
 		return nil
 	}
+	renameErr := os.Rename(o.tmpPath, o.path)
+	if renameErr == nil {
+		o.setTempPath("")
+		return nil
+	}
+
 	// Some files can only be overwritten, e.g. the ones mounted in a container. There is
 	// nothing left to wait for, it's not going to be interrupted by a slow OnResult.
-	if err := overwriteFile(o.path, o.tmpPath); err != nil {
+	staged, err := os.Open(o.tmpPath)
+	if err != nil {
 		return errors.Wrap(renameErr, err.Error())
 	}
+	defer func() { _ = staged.Close() }()
+	target, err := os.OpenFile(o.path, os.O_WRONLY|os.O_CREATE|oNoFollow, 0666)
+	if err != nil {
+		return o.keepTemp(errors.Wrap(renameErr, err.Error()))
+	}
+	defer func() { _ = target.Close() }()
+	return o.overwrite(target, staged)
+}
+
+// overwrite replaces the content of the output file with the staged results
+func (o *outputFile) overwrite(target, staged *os.File) error {
+	// from now on the temporary file might be the only one with all the results, nobody
+	// else must remove it
+	o.track("")
+
+	err := copyContent(target, staged)
+	if err == nil {
+		err = target.Close()
+	}
+	if err != nil {
+		return o.keepTemp(err)
+	}
 	return nil
+}
+
+// keepTemp returns err along with the path of the temporary file, which is not going to
+// be removed anymore.
+func (o *outputFile) keepTemp(err error) error {
+	tmpPath := o.tmpPath
+	o.setTempPath("")
+	return fmt.Errorf("%w (the results are in %s)", err, tmpPath)
 }
 
 // discard removes what was written, unless it was committed
@@ -387,27 +611,23 @@ func (o *outputFile) discard() {
 		o.closed = true
 		_ = o.file.Close()
 	}
-	if o.tmpPath != "" {
-		_ = os.Remove(o.tmpPath)
-		o.tmpPath = ""
+	if o.target != nil {
+		_ = o.target.Close()
+		o.target = nil
 	}
+	o.removeTemp()
 }
 
-// overwriteFile replaces the content of an existing file with the one of another
-func overwriteFile(dstPath, srcPath string) error {
-	src, err := os.Open(srcPath)
+// copyContent replaces the content of a file with the one of another
+func copyContent(dst, src *os.File) error {
+	for _, file := range []*os.File{src, dst} {
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+	}
+	written, err := io.Copy(dst, src)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = src.Close() }()
-
-	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_TRUNC, 0)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(dst, src); err != nil {
-		_ = dst.Close()
-		return err
-	}
-	return dst.Close()
+	return dst.Truncate(written)
 }
